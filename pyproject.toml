@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scmidas"
-version = '0.3.0'
+version = '0.3.1'
 description = "A torch-based integration method for single-cell multi-omic data."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,7 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
 ]
@@ -26,15 +27,15 @@ classifiers = [
 # --- Runtime dependencies (minimal but complete for your current imports) ---
 dependencies = [
   # PyTorch.
-  # Upper bound is <2.11 because torch 2.11 dropped Volta (V100, CC 7.0)
-  # and Pascal (P100, GTX 10xx, CC 6.x) from its CUDA 12.8/12.9 wheels
-  # to ship cuDNN 9.15.1 (which is incompatible with those archs).
-  # On those GPUs, `pip install scmidas` would silently install a torch
-  # that fails at the first CUDA op with "no kernel image is available".
-  # Newer-GPU users (Ampere+) can manually upgrade past this cap.
-  "torch>=2.5,<2.11",
-  "torchvision>=0.20,<0.26",
-  "torchaudio>=2.5,<2.11",
+  # Keep this range wide so pip never replaces a torch that is already
+  # installed: Colab preinstalls a recent one, and a tighter cap makes
+  # `pip install scmidas` re-download torch + CUDA (~4 GB).
+  # Default torch wheels since 2.11 need NVIDIA driver 580+ and a Turing or
+  # newer GPU. Users with older hardware install a matching torch first,
+  # see docs/source/installation.md; scmidas/_gpu_check.py warns them.
+  # Do not add torchvision / torchaudio: scmidas does not import them, and
+  # they pull in a newer torch over the one the user chose.
+  "torch>=2.5,<3",
 
   # Lightning (uses lightning.pytorch.utilities.rank_zero_only)
   "lightning>=2.4,<2.7",

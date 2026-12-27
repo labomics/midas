@@ -1,4 +1,13 @@
 import logging
+import multiprocessing
+
+# Forked workers start instantly. With spawn / forkserver (Windows, macOS, and
+# Linux from Python 3.14) every worker re-imports torch and scanpy, which takes
+# far longer than loading the in-memory data, so load in the main process there.
+_START_METHOD = (
+    multiprocessing.get_start_method(allow_none=True)
+    or multiprocessing.get_all_start_methods()[0]  # the platform default
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +71,7 @@ configs_all["default"] = {
 "grad_clip" : -1,                 # Gradient clipping (grad_clip>0 means clipping).
 
 # Data loader configuration
-"num_workers" : 20,               # Number of worker threads for data loading.
+"num_workers" : 20 if _START_METHOD == "fork" else 0,  # Number of worker processes for data loading.
 "pin_memory" : True,              # Load data into pinned memory.
 "persistent_workers" : True,     # Persistent worker threads.
 "n_max" : 10000                  # Maximum number of samples per batch.

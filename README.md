@@ -37,6 +37,8 @@ conda activate scmidas
 pip install scmidas
 ```
 
+With an older NVIDIA GPU (V100, P100, GTX 10xx) or a driver below 580, [install a matching older PyTorch build first](https://scmidas.readthedocs.io/en/latest/installation.html#older-gpus-or-nvidia-drivers).
+
 ## Quick start
 
 A bundled 1600-cell PBMC RNA+ADT mosaic dataset lets you go from `pip install` to a UMAP in about a minute on a single GPU — no extra downloads, no config files. Click the [Colab badge](https://colab.research.google.com/github/labomics/midas/blob/main/examples/quickstart.ipynb) to run it without installing anything, or copy the snippet:
