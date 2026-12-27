@@ -33,11 +33,20 @@ jobs:
             label: "torch 2.8"
             torch-pip-args: "torch==2.8.* torchvision==0.23.* torchaudio==2.8.*"
             experimental: false
-          # Upper bound — torch 2.10 is the latest within our <2.11 cap.
-          # 2.11 was excluded because its default CUDA wheels dropped Volta/Pascal.
+          # torch 2.10 is the last release whose default wheels are built for CUDA 12.
           - python-version: "3.12"
             label: "torch 2.10"
             torch-pip-args: "torch==2.10.* torchvision==0.25.* torchaudio==2.10.*"
+            experimental: false
+          # What Colab preinstalls (Dec 2026); keeps the quickstart badge working.
+          - python-version: "3.13"
+            label: "torch 2.14"
+            torch-pip-args: "torch==2.14.*"
+            experimental: false
+          # Newest torch, i.e. what a fresh `pip install scmidas` resolves to.
+          - python-version: "3.13"
+            label: "torch 2.16"
+            torch-pip-args: "torch==2.16.*"
             experimental: false
 
     steps:

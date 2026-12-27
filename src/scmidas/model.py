@@ -1178,7 +1178,8 @@ class MIDAS(L.LightningModule):
                 batch_size=self.batch_size,
                 num_workers=self.num_workers,
                 pin_memory=self.pin_memory,
-                persistent_workers=self.persistent_workers
+                # DataLoader rejects persistent_workers=True without workers.
+                persistent_workers=self.persistent_workers and self.num_workers > 0
             )
             logger.info(f'DataLoader created with batch size {self.batch_size} and {self.num_workers} workers.')
         except Exception as e:

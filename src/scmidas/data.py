@@ -246,11 +246,13 @@ class MultiModalDataset(Dataset):
         masks: Optional[Dict[str, str]] = None,
         transform: Optional[Dict[str, str]] = None,
     ):
-        self.mod_dict = mod_dict
+        # Do not keep ``mod_dict``: it may hold AnnData views, which cannot be
+        # sent to DataLoader workers started with spawn / forkserver (Windows,
+        # macOS, and Linux from Python 3.14). The workers crash and training hangs.
         self.mod_id_dict = mod_id_dict
         self.data = {
             modality: modDataset_map[file_type[modality]](path)
-            for modality, path in self.mod_dict.items()
+            for modality, path in mod_dict.items()
         }
 
         if masks:

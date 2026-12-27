@@ -6,6 +6,35 @@ All notable changes to this project will be documented in this file.
 
 ## Version 0.3.x
 
+### v0.3.1 (2026-12-26)
+
+*   **📦 Packaging — relax the torch upper bound to `<3`**
+    *   The previous `<2.11` cap made `pip install scmidas` replace a newer
+        preinstalled torch. On Colab, which now ships torch 2.14, that meant
+        a silent ~4 GB download that looked like a hang in the first cell of
+        the quickstart. The preinstalled torch is now kept.
+    *   Dropped `torchvision` and `torchaudio` from the dependencies. scmidas
+        never imported them, and they could pull in a newer torch over the
+        one already installed.
+    *   ⚠️ A fresh install now resolves to the newest torch, whose default
+        wheels need NVIDIA driver 580+ and a Turing or newer GPU, so it
+        cannot use a V100, P100 or GTX 10xx. With such hardware or an older
+        driver, install a matching torch first; see the installation page.
+        Environments that already have a working torch are not affected.
+        This release was not tested on a V100.
+*   **🐛 Fixes**
+    *   `import scmidas` now also warns when torch cannot use the GPU because
+        the NVIDIA driver is too old. Training used to fall back to the CPU
+        without any message. The advice for Pascal GPUs is now the CUDA 12.6
+        build, because the default torch 2.8-2.10 wheels do not support them.
+    *   Training no longer hangs where Python starts DataLoader workers with
+        spawn or forkserver (Windows, macOS, and Linux from Python 3.14).
+        There, `num_workers` now also defaults to 0 instead of 20, because
+        starting workers took minutes. Linux with fork is unchanged.
+    *   `num_workers=0` no longer requires setting `persistent_workers=False`.
+*   **🧪 CI**
+    *   Added Python 3.13 jobs for `torch 2.14` (Colab) and `torch 2.16`.
+
 ### v0.3.0 (2026-05-09)
 
 Major refresh of the user-facing API around a single :class:`MuData`. The new entry points (`setup_mudata`, `MIDAS(mdata)`, `get_latent_representation`, `get_imputed_values`, `save` / `load`) compose directly with `mdata.obsm`, `sc.pp.neighbors(use_rep=...)`, and the rest of the standard single-cell stack. A new plotting namespace `scmidas.pl` and a data-prep tutorial round out the package for users coming straight from raw 10x output.

@@ -29,7 +29,7 @@ The `[dev]` extra installs `pytest`, `pytest-cov`, `ruff`, `mypy`, and `build`.
 pytest tests/
 ```
 
-CI runs the same suite on Python 3.10, 3.11, and 3.12 — please make sure `pytest` passes locally before opening a pull request.
+CI runs the same suite on Python 3.10, 3.11, 3.12, and 3.13 — please make sure `pytest` passes locally before opening a pull request.
 
 ## Pull request workflow
 
