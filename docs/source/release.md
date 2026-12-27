@@ -50,14 +50,20 @@ earlier versions, including 0.3.1, have the multi-GPU problems below.
         correct one.
     *   With `norm='bn'` (not the default), also pass `sync_batchnorm=True` to
         `train()` when using several GPUs.
-    *   Several GPUs do not speed up small models. On the bundled quickstart
-        data, a step on 4 GPUs took as long as on 1 GPU with 2048 cells per
-        step, and about a quarter longer with 128.
+    *   Several GPUs do not make training faster. Most of a step goes into
+        starting many small computations, not into the computations themselves.
+        On the TEA-DOG tutorial data (RNA+ADT+ATAC), a step took 119 ms on 1
+        GPU and 133 ms on 4 GPUs with 256 cells, and 164 ms and 154 ms with
+        2048 cells.
 *   **✅ Tests**
     *   Added `tests/test_ddp.py`. Among others, it trains with 1 and with 3
-        processes and checks that weights and logged losses are equal.
+        processes on RNA, ADT and chunked ATAC data and checks that weights and
+        logged losses are equal.
     *   Checked on up to 4 NVIDIA A800 GPUs with torch 2.5.1 and 2.14.1, and on
         CPU with torch 2.16.
+    *   Compared 1 and 4 GPUs on the tutorial datasets `teadog_mosaic_mtx`
+        (RNA+ADT+ATAC, 31k cells) and `wnn_mosaic_8batch_mtx` (RNA+ADT, 53k
+        cells): same loss curves, cell type separation and batch mixing.
 
 ### v0.3.1 (2026-12-26)
 

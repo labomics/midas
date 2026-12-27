@@ -165,16 +165,24 @@ if __name__ == '__main__':
 """
 
 # No latent noise or dropout, and double precision, so that runs with different
-# numbers of processes can be compared number by number.
+# numbers of processes can be compared number by number. Two of the four batches
+# also get (random) ATAC data in three chunks, like chromosomes.
 _EXACT = _SETUP + """
+import anndata
 import lightning as L
+import mudata
+import numpy as np
 
 if __name__ == '__main__':
     L.seed_everything(0)
     scmidas.model.VAE.sample_gaussian = staticmethod(lambda mu, logvar: mu)
     configs_all['default'].update(drop=0, s_drop_rate=0)
     mdata = scmidas.datasets.quickstart()
-    scmidas.MIDAS.setup_mudata(mdata, batch_key='batch')
+    rna, adt = mdata['rna'], mdata['adt']
+    obs = rna.obs.loc[rna.obs['batch'].isin(['p1_0', 'p3_0']), ['batch']]
+    counts = np.random.default_rng(0).poisson(0.3, (len(obs), 60)).astype('float32')
+    mdata = mudata.MuData({'rna': rna, 'adt': adt, 'atac': anndata.AnnData(counts, obs=obs)})
+    scmidas.MIDAS.setup_mudata(mdata, batch_key='batch', dims_x={'atac': [30, 20, 10]})
     model = scmidas.MIDAS(mdata, batch_size=64, save_model_path='ckpt')
     # The batch label encoder always builds float32 input.
     model.net.s_encoder.s_encoder.register_forward_pre_hook(lambda module, args: (args[0].double(),))
@@ -229,6 +237,7 @@ def test_training_does_not_depend_on_the_number_of_processes(tmp_path):
     three = _run(tmp_path / 'three', _EXACT, '3', n_ranks=3)  # shares of 22, 21 and 21 cells
 
     assert single['steps'] == three[0]['steps'] > 20
+    assert 'recon_loss/atac_epoch' in single['metrics']
     _assert_same_weights(three[0], three[2], rtol=0, atol=0)
     _assert_same_weights(single, three[0], rtol=1e-6, atol=1e-7)
     assert single['metrics'].keys() == three[0]['metrics'].keys()
