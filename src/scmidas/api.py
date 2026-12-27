@@ -66,8 +66,9 @@ def integrate(
             Training epochs. Default 65 (quickstart-tuned). For real
             data, override with 1000-2000.
         batch_size : int, optional
-            Mini-batch size. Default 128 (quickstart-tuned). For real
-            data, 256 is a more typical choice.
+            Cells per training step over all GPUs together. Default 128
+            (quickstart-tuned). For real data, 256 is a more typical
+            choice.
         accelerator, devices, strategy
             Forwarded to ``lightning.Trainer``. Default ``'auto'``
             picks GPU if available.
@@ -122,5 +123,7 @@ def integrate(
         devices=devices,
         strategy=strategy,
     )
-    mdata.obsm[key_added] = model.get_latent_representation()
+    latent = model.get_latent_representation()
+    if latent is not None:  # DDP ranks other than 0 get None
+        mdata.obsm[key_added] = latent
     return model

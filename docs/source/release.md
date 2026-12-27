@@ -6,6 +6,65 @@ All notable changes to this project will be documented in this file.
 
 ## Version 0.3.x
 
+### v0.3.2 (2026-12-27)
+
+Multi-GPU (DDP) training now gives the same result as single-GPU training. All
+earlier versions, including 0.3.1, have the multi-GPU problems below.
+**Single-GPU results are unchanged**, bit for bit.
+
+*   **🐛 Fixes — multi-GPU training**
+    *   Gradients are averaged over all GPUs. Before, each GPU trained its own
+        copy of the model on its share of the cells, and only the copy of the
+        first GPU was kept. No error was shown.
+    *   ⚠️ `batch_size` is now the number of cells per training step over all
+        GPUs together. It used to be per GPU, so the number of GPUs changed the
+        effective batch size. To keep the old size per GPU, multiply
+        `batch_size` by the number of GPUs.
+    *   An epoch has the same steps as on a single GPU. Before, small batches
+        of the mosaic were not repeated to match the largest one, so epochs
+        were shorter and small batches had less weight.
+    *   Training no longer hangs when no random seed is set, or when the cells
+        cannot be divided evenly over the GPUs.
+    *   GPUs no longer use the same latent noise and dropout masks for
+        different cells when a seed is set.
+    *   Logged losses describe the whole batch, not the share of one GPU.
+    *   `scmidas.integrate()` no longer raises an error in the processes of the
+        other GPUs after training.
+    *   `strategy='ddp_notebook'`, which the tutorials suggest for notebooks, works
+        again. `import scmidas` used the GPU to check whether torch supports it,
+        and that made this strategy fail. The check now reads `nvidia-smi`, so
+        importing also no longer takes memory on the first GPU.
+*   **🐛 Fixes — all users**
+    *   `load_config()` returns a copy. Before, changing the returned dict, or
+        calling `scmidas.integrate()`, also changed the defaults of every model
+        created later in the same process. For example, `integrate()` raised
+        the default learning rate from 1e-4 to 3e-4.
+    *   The warning about a too old NVIDIA driver, added in 0.3.1, was never
+        shown on Linux. It now is, and names the driver version torch needs.
+        For GPUs newer than the installed torch, the advice is now to update
+        torch instead of installing the CUDA 12.6 build.
+    *   Training steps no longer convert the whole batch to text for a debug
+        message that is normally not shown.
+*   **📌 Notes**
+    *   `sampler_type` is ignored under DDP, where the DDP sampler is the only
+        correct one.
+    *   With `norm='bn'` (not the default), also pass `sync_batchnorm=True` to
+        `train()` when using several GPUs.
+    *   Several GPUs do not make training faster. Most of a step goes into
+        starting many small computations, not into the computations themselves.
+        On the TEA-DOG tutorial data (RNA+ADT+ATAC), a step took 119 ms on 1
+        GPU and 133 ms on 4 GPUs with 256 cells, and 164 ms and 154 ms with
+        2048 cells.
+*   **✅ Tests**
+    *   Added `tests/test_ddp.py`. Among others, it trains with 1 and with 3
+        processes on RNA, ADT and chunked ATAC data and checks that weights and
+        logged losses are equal.
+    *   Checked on up to 4 NVIDIA A800 GPUs with torch 2.5.1 and 2.14.1, and on
+        CPU with torch 2.16.
+    *   Compared 1 and 4 GPUs on the tutorial datasets `teadog_mosaic_mtx`
+        (RNA+ADT+ATAC, 31k cells) and `wnn_mosaic_8batch_mtx` (RNA+ADT, 53k
+        cells): same loss curves, cell type separation and batch mixing.
+
 ### v0.3.1 (2026-12-26)
 
 *   **📦 Packaging — relax the torch upper bound to `<3`**

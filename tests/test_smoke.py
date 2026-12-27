@@ -21,6 +21,16 @@ def test_load_config_default_returns_dict():
     assert "dim_u" in cfg
 
 
+def test_changing_a_loaded_config_does_not_change_the_defaults():
+    from scmidas.config import load_config
+
+    cfg = load_config()
+    cfg["lr_net"] = 123
+    cfg["dims_dsc"].append(123)
+    assert load_config()["lr_net"] != 123
+    assert 123 not in load_config()["dims_dsc"]
+
+
 def test_load_config_unknown_raises():
     from scmidas.config import load_config
 

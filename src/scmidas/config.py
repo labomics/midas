@@ -1,3 +1,4 @@
+import copy
 import logging
 import multiprocessing
 
@@ -85,6 +86,10 @@ def load_config(config_name :str = "default"):
     Parameters:
         config_name : str
             Item name from the configuration.
+
+    Returns:
+        dict:
+            A copy, so changing it does not affect the defaults of other models.
     """
     logger.info(f'The model is initialized with the {config_name} configurations.')
-    return configs_all[config_name]
+    return copy.deepcopy(configs_all[config_name])
