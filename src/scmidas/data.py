@@ -15,9 +15,8 @@ from tqdm import tqdm
 import logging
 
 import torch
-import torch.distributed as dist
 from torch.utils.data.distributed import DistributedSampler
-from torch.utils.data import Dataset, Sampler
+from torch.utils.data import Dataset, RandomSampler, Sampler, SequentialSampler
 
 from .nn import transform_registry
 from .utils import load_csv
@@ -323,6 +322,10 @@ class MultiBatchSampler(Sampler):
     """
     Custom sampler for multi-batch sampling across multiple datasets.
 
+    Every training step takes ``batch_size`` samples from one dataset. In each
+    epoch all datasets are visited equally often; smaller ones are repeated
+    until they match the largest one.
+
     Parameters:
         data_source : Dataset
             Dataset.
@@ -332,6 +335,10 @@ class MultiBatchSampler(Sampler):
             Number of samples per batch, default is 1.
         n_max : int
             Maximum number of samples to draw from each dataset, default is 10000.
+        generator : torch.Generator, optional
+            Source of randomness for the sample order. Default is the global one.
+        rng : random.Random, optional
+            Source of randomness for the dataset order. Default is the global one.
     """
 
     def __init__(
@@ -340,6 +347,8 @@ class MultiBatchSampler(Sampler):
         shuffle: bool = True,
         batch_size: int = 1,
         n_max: int = 10000,
+        generator: Optional[torch.Generator] = None,
+        rng: Optional[random.Random] = None,
     ):
         if not hasattr(data_source, 'datasets') or not hasattr(data_source, 'cumulative_sizes'):
             raise ValueError('Data source must be a ConcatDataset or equivalent.')
@@ -349,9 +358,8 @@ class MultiBatchSampler(Sampler):
         self.batch_size = batch_size
         self.n_dataset = len(self.data.datasets)
         self.n_max = min(max(len(d) for d in self.data.datasets), n_max)
-        self.Sampler = (
-            torch.utils.data.RandomSampler if shuffle else torch.utils.data.SequentialSampler
-        )
+        self.generator = generator
+        self.rng = random if rng is None else rng
 
     def __len__(self) -> int:
         """
@@ -376,7 +384,8 @@ class MultiBatchSampler(Sampler):
 
         # Create individual samplers and iterators for each dataset
         sampler_indv = [
-            self.Sampler(self.data.datasets[idx]) for idx in range(self.n_dataset)
+            RandomSampler(d, generator=self.generator) if self.shuffle else SequentialSampler(d)
+            for d in self.data.datasets
         ]
         sampler_iter_indv = [iter(s) for s in sampler_indv]
 
@@ -388,7 +397,7 @@ class MultiBatchSampler(Sampler):
         for _ in range(n_iter):
             # Shuffle dataset order if required
             if self.shuffle:
-                random.shuffle(idx_dataset)
+                self.rng.shuffle(idx_dataset)
 
             for i in idx_dataset:
                 s = sampler_iter_indv[i]
@@ -408,11 +417,20 @@ class MultiBatchSampler(Sampler):
 
 class MyDistributedSampler(DistributedSampler):
     """
-    A custom distributed sampler for datasets split across multiple replicas.
+    Splits the batches of :class:`MultiBatchSampler` over all DDP ranks.
+
+    Every rank computes the same plan of batches from ``seed`` and the epoch,
+    then takes its own share of each batch. So for any number of ranks, a
+    training step uses the same samples as on a single GPU, all ranks work on
+    the same dataset (their modalities must match, or DDP would hang), and all
+    ranks run the same number of steps.
+
+    Use :attr:`rank_batch_size` as the batch size of this rank's DataLoader. It
+    differs by at most one between ranks.
 
     Parameters:
         dataset : Dataset
-            The dataset to sample from.
+            The ConcatDataset to sample from.
         num_replicas : Optional[int]
             Number of replicas in the distributed setup, default is determined by `torch.distributed`.
         rank : Optional[int]
@@ -420,9 +438,9 @@ class MyDistributedSampler(DistributedSampler):
         shuffle : bool
             Whether to shuffle the data, default is True.
         seed : int
-            Random seed for shuffling, default is 0.
+            Random seed for shuffling, default is 0. Must be the same on all ranks.
         batch_size : int
-            Number of samples per batch, default is 256.
+            Number of samples per training step over all ranks, default is 256.
         n_max : int
             Maximum number of samples per dataset, default is 10000.
     """
@@ -437,23 +455,8 @@ class MyDistributedSampler(DistributedSampler):
         batch_size: int = 256,
         n_max: int = 10000,
     ) -> None:
-        if num_replicas is None:
-            if not dist.is_available():
-                raise RuntimeError('Requires distributed package to be available')
-            num_replicas = dist.get_world_size()
-        if rank is None:
-            if not dist.is_available():
-                raise RuntimeError('Requires distributed package to be available')
-            rank = dist.get_rank()
-        if rank >= num_replicas or rank < 0:
-            raise ValueError(
-                f'Invalid rank {rank}, rank should be in the interval [0, {num_replicas - 1}]'
-            )
-
-        # Initialize the base DistributedSampler so that:
-        #   - self.epoch is set to 0
-        #   - Lightning's automatic sampler.set_epoch(epoch) (inherited
-        #     from DistributedSampler) takes effect each epoch.
+        # The base class also makes Lightning keep this sampler and call
+        # set_epoch(epoch) before each epoch.
         super().__init__(
             dataset,
             num_replicas=num_replicas,
@@ -461,101 +464,54 @@ class MyDistributedSampler(DistributedSampler):
             shuffle=shuffle,
             seed=seed,
         )
-
-        self.n_dataset = len(self.dataset.datasets)
-        self.n_sample = [len(d) // num_replicas for d in self.dataset.datasets]
+        if batch_size < self.num_replicas:
+            raise ValueError(
+                f'batch_size ({batch_size}) is the total over all GPUs and must be '
+                f'at least the number of GPUs ({self.num_replicas}).'
+            )
         self.batch_size = batch_size
         self.n_max = n_max
 
-        # Cumulative dataset sizes for indexing
-        self.push_index_val = [0] + self.dataset.cumulative_sizes
-        self.all_indices = []
-        self.all_length = []
+        share, extra = divmod(batch_size, self.num_replicas)
+        self.rank_batch_size = share + (1 if self.rank < extra else 0)
+        self._rank_start = self.rank * share + min(self.rank, extra)
 
-        # Generate indices for each dataset
-        for idx in range(self.n_dataset):
-            indices = list(
-                range(
-                    self.rank + self.push_index_val[idx],
-                    self.push_index_val[idx + 1],
-                    self.num_replicas,
-                )
-            )
-            self.all_indices.append(indices)
-            self.all_length.append(len(indices))
+    def _plan(self) -> MultiBatchSampler:
+        """Batches of the current epoch, the same on every rank."""
+        seed = self.seed + self.epoch
+        return MultiBatchSampler(
+            self.dataset,
+            shuffle=self.shuffle,
+            batch_size=self.batch_size,
+            n_max=self.n_max,
+            generator=torch.Generator().manual_seed(seed),
+            rng=random.Random(seed),
+        )
 
     def __iter__(self) -> Iterator[_T_co]:
         """
-        Iterate over the distributed dataset, ensuring balanced sampling across replicas.
-
-        Two RNG streams are used to keep DDP correct under mosaic data:
-            - g_shared (same seed on every rank) drives the dataset-visit
-              order, so all ranks process the same sub-batch at the same
-              training step. With non-uniform per-sub-batch modality
-              combinations, this is what keeps the encoder graph identical
-              across ranks and avoids NCCL all-reduce hangs under
-              ``find_unused_parameters=False``.
-            - g_local (rank-specific seed) shuffles each rank's own
-              indices within a dataset; these are disjoint across ranks
-              by construction, so divergence here is fine.
+        Iterate over this rank's share of each batch.
 
         Returns:
             Iterator:
                 Iterator over indices for the current replica.
         """
-        epoch = getattr(self, 'epoch', 0)
-        g_shared = random.Random(self.seed + epoch)
-        g_local = random.Random(self.seed + epoch * self.num_replicas + self.rank)
-
-        sampler_indv = []
-        sampler_iter_indv = []
-        n_sample_by_dataset = []
-
-        # Prepare samplers for each dataset.
-        # Copy self.all_indices[idx] before shuffling so successive epochs
-        # do not operate on a previously-shuffled list.
-        for idx in range(self.n_dataset):
-            indices = list(self.all_indices[idx])
-            if self.shuffle:
-                g_local.shuffle(indices)
-            indices = indices[: self.n_max]
-            sampler_indv.append(indices)
-            sampler_iter_indv.append(iter(indices))
-            n_sample_by_dataset.append(len(indices))
-
-        n_iter = math.ceil(max(n_sample_by_dataset) / self.batch_size) * self.n_dataset
-
-        idx_dataset = list(range(self.n_dataset))
-        indices = []
-
-        # Main sampling loop
-        for _ in range(n_iter):
-            g_shared.shuffle(idx_dataset)  # cross-rank consistent dataset order
-            for i in idx_dataset:
-                s = sampler_iter_indv[i]
-                order_indv = []
-                for _ in range(self.batch_size):
-                    try:
-                        order_indv.append(next(s))
-                    except StopIteration:
-                        sampler_iter_indv[i] = iter(sampler_indv[i])
-                        s = sampler_iter_indv[i]
-                        order_indv.append(next(s))
-                indices.extend(order_indv)
-
-        return iter(indices)
+        indices = list(self._plan())
+        return iter([
+            index
+            for start in range(self._rank_start, len(indices), self.batch_size)
+            for index in indices[start:start + self.rank_batch_size]
+        ])
 
     def __len__(self) -> int:
         """
-        Calculate the number of samples in the sampler.
+        Calculate the number of samples this rank draws per epoch.
 
         Returns:
             int:
-                Number of samples across all datasets.
+                Number of training steps times :attr:`rank_batch_size`.
         """
-        return sum(self.all_length)
-        # max_samples = min(max(self.all_length), self.n_max)
-        # return math.ceil(max_samples / self.batch_size) * self.n_dataset * self.batch_size
+        return len(self._plan()) // self.batch_size * self.rank_batch_size
 
 def download_file(url: str, dest_path):
     """Helper function to download a file from a URL with progress display.

@@ -501,13 +501,17 @@ class VAE(nn.Module):
         # Handle batch-specific information. See https://github.com/labomics/midas/issues/12.
         if not self.drop_s and 's' in data:
             s_drop_rate = self.s_drop_rate if self.training else 0
-            if torch.rand([]).item() < 1 - s_drop_rate:
+            # Dropping s removes a loss term, so all DDP ranks must agree on it.
+            # Inference may run on one rank only and must not wait for others.
+            device = next(iter(x.values())).device
+            r = shared_rand(device) if self.training else torch.rand([]).item()
+            if r < 1 - s_drop_rate:
                 s = data['s']
 
         # Encode data
         # check device:
-        logger.debug(f"x device: {next(iter(x.values())).device}")
-        logger.debug(f"model device: {next(self.parameters()).device}")
+        logger.debug("x device: %s", next(iter(x.values())).device)
+        logger.debug("model device: %s", next(self.parameters()).device)
         z_x_mu, z_x_logvar = self.encoder(x, e)
         z_s_mu, z_s_logvar = self.encode_batch(s)
 
@@ -871,6 +875,9 @@ class MIDAS(L.LightningModule):
           :meth:`configure_data_from_mdata` /
           :meth:`configure_data_from_dir`. Kept for backwards compatibility;
           will be removed in 0.4.0.
+
+        ``batch_size`` is the number of cells per training step over all GPUs
+        together, so results do not depend on the number of GPUs.
         """
         super(MIDAS, self).__init__()
         self.start_epoch = 0
@@ -1089,7 +1096,7 @@ class MIDAS(L.LightningModule):
             combs : List[List[str]]
                 Combinations of modalities.
             batch_size : int, optional
-                Size of each training batch, by default 256.
+                Cells per training step over all GPUs together, by default 256.
             n_save : int, optional
                 Interval (in epochs) for saving model checkpoints, by default 500.
             save_model_path : str, optional
@@ -1154,34 +1161,31 @@ class MIDAS(L.LightningModule):
         except Exception as e:
             raise ValueError('Failed to concatenate datasets. Please check the input datalist.') from e
 
-        # Select the appropriate sampler.
-        # 'auto' picks the DDP sampler when a process group is initialized;
-        # this matches the user-visible 'auto' name and prevents silent
-        # rank-agnostic sampling under DDP.
-        use_ddp_sampler = self.sampler_type == 'ddp' or (
-            self.sampler_type == 'auto'
-            and dist.is_available()
-            and dist.is_initialized()
-        )
-        if use_ddp_sampler:
+        # Under DDP the ranks must split each batch, so there the DDP sampler is
+        # the only correct choice, whatever ``sampler_type`` says.
+        if self.sampler_type == 'ddp' or (dist.is_available() and dist.is_initialized()):
             logger.info('Using Distributed Data Parallel (DDP) sampler.')
-            sampler = MyDistributedSampler(dataset, batch_size=self.batch_size, n_max=self.n_max)
+            sampler = MyDistributedSampler(
+                dataset, seed=shared_seed(self.device), batch_size=self.batch_size, n_max=self.n_max
+            )
+            batch_size = sampler.rank_batch_size
         else:
             logger.info('Using MultiBatchSampler for data loading.')
             sampler = MultiBatchSampler(dataset, batch_size=self.batch_size, n_max=self.n_max)
+            batch_size = self.batch_size
 
         # Create the DataLoader
         try:
             train_loader = DataLoader(
                 dataset,
                 sampler=sampler,
-                batch_size=self.batch_size,
+                batch_size=batch_size,
                 num_workers=self.num_workers,
                 pin_memory=self.pin_memory,
                 # DataLoader rejects persistent_workers=True without workers.
                 persistent_workers=self.persistent_workers and self.num_workers > 0
             )
-            logger.info(f'DataLoader created with batch size {self.batch_size} and {self.num_workers} workers.')
+            logger.info(f'DataLoader created with batch size {batch_size} and {self.num_workers} workers.')
         except Exception as e:
             raise RuntimeError('Failed to create DataLoader. Check DataLoader configuration.') from e
         logger.debug(f'DataLoader: {len(train_loader)}')
@@ -1210,8 +1214,18 @@ class MIDAS(L.LightningModule):
             self.dsc_optim.load_state_dict(self.loaded_dsc_optim_state)
 
         return [self.net_optim, self.dsc_optim]
-    
-    def training_step(self, 
+
+    def on_train_start(self):
+        """
+        Give each DDP rank its own random numbers.
+
+        ``seed_everything`` puts all ranks in the same random state. They would
+        then use the same latent noise and dropout masks for different cells.
+        """
+        if is_distributed():
+            torch.manual_seed(shared_seed(self.device) + dist.get_rank())
+
+    def training_step(self,
                       batch: Dict[str, Dict[str, torch.Tensor]], 
                       batch_idx: int) -> torch.Tensor:
         """
@@ -1228,11 +1242,18 @@ class MIDAS(L.LightningModule):
                 Total VAE loss for the current batch.
         """
         # Forward pass through the VAE
-        logger.debug(f"Training step - batch index: {batch_idx}")
-        logger.debug(f"Input: {batch}")
+        # No f-strings here: turning a batch into text is slow, and an f-string
+        # does it in every step even when debug logging is off.
+        logger.debug("Training step - batch index: %s", batch_idx)
+        logger.debug("Input: %s", batch)
         x_r_pre, s_r_pre, z_mu, z_logvar, z, c, u, z_uni, c_all = self.net(batch)
-        logger.debug(f"Current batch: {batch['s']['joint'][0]}")
+        logger.debug("Current batch: %s", batch['s']['joint'][0])
         c_all['joint'] = c
+
+        # Each loss is a mean over the cells of this rank. With this weight, the
+        # mean over ranks (of gradients and logged values) is the mean over all
+        # cells of the batch, as on a single GPU.
+        weight = rank_weight(batch['s']['joint'].size(0), self.device)
 
         # Compute reconstruction loss
         recon_loss, recon_dict = self.calc_recon_loss(
@@ -1241,39 +1262,43 @@ class MIDAS(L.LightningModule):
             filter_keys(self.__dict__, 'distribution_dec_'), 
             filter_keys(self.__dict__, 'lam_recon_')
         )
-        recon_loss *= self.lam_recon
+        recon_loss *= self.lam_recon * weight
 
         # Compute KLD loss
         kld_loss = self.calc_kld_z_loss(
             self.dim_c, self.dim_u, self.lam_kld_c, self.lam_kld_u, z_mu, z_logvar
-        ) * self.lam_kld
+        ) * self.lam_kld * weight
 
         # Compute consistency loss
-        consistency_loss = self.calc_consistency_loss(z_uni) * self.lam_alignment
+        consistency_loss = self.calc_consistency_loss(z_uni) * self.lam_alignment * weight
 
         # Compute total VAE loss
         loss_net = recon_loss + kld_loss + consistency_loss
 
         # Train discriminator for n_iter_disc iterations
         for _ in range(self.n_iter_disc):
-            self.train_discriminator(c_all, batch['s'])
+            self.train_discriminator(c_all, batch['s'], weight)
 
         # Compute adversarial loss for the VAE
         s_pred = self.dsc(c_all)
-        loss_dsc = self.calc_dsc_loss(s_pred, batch['s']) * self.lam_dsc
+        loss_dsc = self.calc_dsc_loss(s_pred, batch['s']) * self.lam_dsc * weight
         loss_net = loss_net - loss_dsc * self.lam_adv
-    
+
         # Update VAE model
         self.update_model(loss_net, self.net, self.net_optim, self.grad_clip)
 
-        # Log training losses
+        # Log training losses. recon_dict holds sums over cells, not means, so
+        # undo the division by the number of ranks.
+        if is_distributed():
+            recon_dict = {k: v * dist.get_world_size() for k, v in recon_dict.items()}
         self.log_losses(recon_loss, kld_loss, consistency_loss, loss_net, loss_dsc, recon_dict)
 
         return loss_net
 
     def train_discriminator(self, 
                             c_all: Dict[str, torch.Tensor], 
-                            targets: Dict[str, torch.Tensor]):
+                            targets: Dict[str, torch.Tensor],
+                            weight: float = 1.0):
         """
         Train the discriminator with modality-specific latent representations.
 
@@ -1282,9 +1307,11 @@ class MIDAS(L.LightningModule):
                 Dictionary of latent representations for each modality.
             targets : Dict[str, torch.Tensor]
                 Ground truth batch labels for each modality.
+            weight : float
+                Weight of this DDP rank, see :func:`scmidas.utils.rank_weight`.
         """
         s_pred = self.dsc(detach_tensors(c_all))
-        loss_dsc = self.calc_dsc_loss(s_pred, targets) * self.lam_dsc
+        loss_dsc = self.calc_dsc_loss(s_pred, targets) * self.lam_dsc * weight
         self.update_model(loss_dsc, self.dsc, self.dsc_optim, self.grad_clip)
 
     def train(self, **kwargs):
@@ -2313,6 +2340,8 @@ class MIDAS(L.LightningModule):
             loss_dsc : torch.Tensor
                 Discriminator loss.
         """
+        # batch_size=1 weights all steps and ranks equally in the epoch mean. The
+        # values already account for the number of cells of each rank.
         self.log_dict(
             {
                 'loss_/recon_loss': recon_loss,
@@ -2324,8 +2353,9 @@ class MIDAS(L.LightningModule):
             prog_bar=True,
             on_epoch=True,
             sync_dist=True,
+            batch_size=1,
         )
-        self.log_dict(recon_dict, on_epoch=True, sync_dist=True)
+        self.log_dict(recon_dict, on_epoch=True, sync_dist=True, batch_size=1)
 
     @staticmethod
     def update_model(
@@ -2335,6 +2365,8 @@ class MIDAS(L.LightningModule):
         grad_clip: int=-1):
         """
         Update model parameters using backpropagation.
+
+        Under DDP, gradients are averaged over all ranks before the update.
 
         Parameters:
             loss : torch.Tensor
@@ -2348,6 +2380,7 @@ class MIDAS(L.LightningModule):
         """
         optimizer.zero_grad()
         loss.backward()
+        average_gradients(model)
         if grad_clip > 0:
             nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()

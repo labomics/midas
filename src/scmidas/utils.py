@@ -18,10 +18,96 @@ import scipy.sparse as sp
 # Third-Party Library Imports
 import numpy as np
 import torch
+import torch.distributed as dist
 from tqdm import tqdm
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def is_distributed() -> bool:
+    """
+    Whether training runs on more than one DDP process.
+    """
+    return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+
+
+def _from_rank0(value: torch.Tensor, device: Optional[torch.device]) -> torch.Tensor:
+    """
+    Return rank 0's ``value`` on every DDP rank. NCCL needs the rank's GPU as ``device``.
+    """
+    if is_distributed():
+        value = value.to(device)
+        dist.broadcast(value, src=0)
+    return value
+
+
+def shared_rand(device: Optional[torch.device] = None) -> float:
+    """
+    Draw one uniform random number in [0, 1) that is the same on every DDP rank.
+
+    Use it for random choices that change which losses or parameters a training
+    step uses. If ranks chose differently, they would issue different collective
+    calls and wait for each other forever. Outside DDP this is ``torch.rand``.
+    """
+    return _from_rank0(torch.rand([]), device).item()
+
+
+def shared_seed(device: Optional[torch.device] = None) -> int:
+    """
+    Draw one random seed that is the same on every DDP rank.
+    """
+    return _from_rank0(torch.randint(2 ** 31, []), device).item()
+
+
+def rank_weight(n_cells: int, device: Optional[torch.device] = None) -> float:
+    """
+    Weight that turns a mean over DDP ranks into a mean over all cells.
+
+    A loss that is a mean over this rank's ``n_cells`` cells must be multiplied
+    by it before ranks are averaged. It is 1 if all ranks have equally many
+    cells, and outside DDP.
+    """
+    if not is_distributed():
+        return 1.0
+    total = torch.tensor(float(n_cells), device=device)
+    dist.all_reduce(total)
+    return n_cells * dist.get_world_size() / total.item()
+
+
+@torch.no_grad()
+def average_gradients(model: torch.nn.Module) -> None:
+    """
+    Replace the gradients of ``model`` by their mean over all DDP ranks.
+
+    MIDAS optimizes manually and calls ``loss.backward()`` itself, and Lightning
+    does not let DDP reduce gradients in that case. ``manual_backward()`` would,
+    but only with ``find_unused_parameters=True``, because each MIDAS update
+    touches only part of the parameters. Averaging here works with every DDP
+    strategy. Outside DDP this does nothing.
+
+    Parameters:
+        model : torch.nn.Module
+            Model whose gradients were just computed. A parameter without a
+            gradient on some ranks counts as zero there; one without a gradient
+            on any rank keeps ``grad=None``, so the optimizer skips it.
+    """
+    if not is_distributed():
+        return
+    params = [p for p in model.parameters() if p.requires_grad]
+    if not params:
+        return
+
+    grads = [torch.zeros_like(p) if p.grad is None else p.grad for p in params]
+    has_grad = grads[0].new_tensor([p.grad is not None for p in params])
+    # A single all-reduce for all gradients and flags.
+    flat = torch.cat([g.reshape(-1) for g in grads] + [has_grad])
+    dist.all_reduce(flat)
+
+    n_ranks_with_grad = flat[-len(params):].tolist()
+    means = (flat[:-len(params)] / dist.get_world_size()).split([p.numel() for p in params])
+    for p, mean, n in zip(params, means, n_ranks_with_grad):
+        p.grad = mean.view_as(p).to(p.dtype) if n > 0 else None
 
 
 def load_csv(filename: str) -> list:
