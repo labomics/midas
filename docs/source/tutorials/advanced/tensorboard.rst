@@ -9,7 +9,8 @@ TensorBoard without modifying MIDAS itself.
 Logging scalars
 ~~~~~~~~~~~~~~~
 
-Pass a ``TensorBoardLogger`` to ``L.Trainer``, then forward the trainer
+TensorBoard is not installed with scmidas, so run ``pip install tensorboard``
+first. Then pass a ``TensorBoardLogger`` to ``L.Trainer``, then forward the trainer
 to ``model.train`` via ``logger=`` (which itself is forwarded to
 ``Trainer``). With the v0.3 API:
 
@@ -57,4 +58,4 @@ proceeds, pass ``viz_umap_tb=True`` (and a checkpointing interval) to
     model.train(max_epochs=2000, logger=tb_logger)
 
 The UMAP image is added to the TensorBoard ``Images`` tab on each save
-boundary.
+boundary. It is also saved in ``figs/`` in ``save_model_path``.

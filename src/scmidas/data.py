@@ -257,15 +257,32 @@ class MultiModalDataset(Dataset):
         if masks:
             self.mask = {}
             for modality in masks:
+                if modality not in self.data:
+                    continue
                 if isinstance(masks[modality], str):
                     self.mask[modality] = np.array(load_csv(masks[modality])[1][1:]).astype(np.float32)
                 else:
-                    self.mask[modality] = masks[modality]
+                    self.mask[modality] = np.asarray(masks[modality], dtype=np.float32)
         else:
             self.mask = None
         
         self.transform = transform or {}
-        self.size = len(next(iter(self.data.values())))  # Determine dataset size from the first modality
+
+        n_cells = {modality: len(dataset) for modality, dataset in self.data.items()}
+        if len(set(n_cells.values())) > 1:
+            raise ValueError(
+                f'The modalities of a batch have different numbers of cells: {n_cells}. '
+                'Row i of every modality must be the same cell.'
+            )
+        self.size = next(iter(n_cells.values()))
+
+        for modality, mask in (self.mask or {}).items():
+            n_features = len(self.data[modality][0]) if self.size else len(mask)
+            if mask.shape != (n_features,):
+                raise ValueError(
+                    f'The mask of modality {modality!r} has the shape {mask.shape}, but the '
+                    f'modality has {n_features} features. A mask needs one value per feature.'
+                )
 
     def __len__(self) -> int:
         """

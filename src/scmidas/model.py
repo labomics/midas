@@ -1,3 +1,4 @@
+import functools
 import os
 import datetime
 
@@ -24,11 +25,29 @@ from lightning.pytorch.utilities import rank_zero_only
 import logging
 
 # Project-Specific Imports
-from .data import MyDistributedSampler, MultiBatchSampler, MultiModalDataset
+from .data import MyDistributedSampler, MultiBatchSampler, MultiModalDataset, adataDataset
 from .utils import *
 
 logger = logging.getLogger(__name__)
 from .nn import MLP, Layer1D, distribution_registry, transform_registry
+
+
+def _keep_training_mode(method):
+    """
+    Let a method switch the VAE to evaluation mode and undo that afterwards.
+
+    Lightning does not switch it back when training starts, so the VAE would
+    train without dropout and latent sampling after every prediction.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        was_training = self.net.training
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self.net.train(was_training)
+    return wrapper
+
 
 class Encoder(nn.Module):
     """
@@ -290,7 +309,7 @@ class Decoder(nn.Module):
         for modality, output in data_dict.items():
             distribution = self.__dict__[f'distribution_dec_{modality}']
             activation_fn = distribution_registry.get_activate(distribution)
-            data_dict[modality] = activation_fn(output)
+            data_dict[modality] = activation_fn(full_precision(output))
 
         return data_dict
 
@@ -641,10 +660,9 @@ class VAE(nn.Module):
         dims_h = self.dims_x.copy()
 
         # Adjust dimensions based on pre-encoding layers
-        for key in filter_keys(self.__dict__, 'dims_before_enc_'):
-            modality = key.split('_')[-1]
-            if  (modality in self.dims_x) and (len(self.dims_x[modality]) > 1):
-                dims_h[modality] = [sum([self.__dict__[key][-1]] * len(self.dims_x[modality]))]
+        for modality, chunks in self.dims_x.items():
+            if len(chunks) > 1:
+                dims_h[modality] = [self.__dict__[f'dims_before_enc_{modality}'][-1] * len(chunks)]
         return dims_h
 
     def gen_real_data(self, 
@@ -665,13 +683,15 @@ class VAE(nn.Module):
         """
         x_r = {}
         for modality, tensor in x_r_pre.items():
-            # Apply inverse transformations if needed
-            if f'trsf_before_enc_{modality}' in self.__dict__:
-                tensor = reverse_trsf(self.__dict__[f'trsf_before_enc_{modality}'].split('_')[-1], tensor)
+            # The reconstruction loss compares the decoder output with the data
+            # as given, so the output is on the scale of that loss: the Poisson
+            # loss takes log rates, whatever transformation the encoder uses.
+            distribution = self.__dict__[f'distribution_dec_{modality}']
+            if distribution == 'POISSON' or self.__dict__.get(f'trsf_before_enc_{modality}') == 'log1p':
+                tensor = tensor.exp()
 
             # Apply sampling or directly return the data
-            x_r[modality] = self.sample(
-                self.__dict__[f'distribution_dec_{modality}'].split('_')[-1], tensor, sampling)
+            x_r[modality] = self.sample(distribution, tensor, sampling)
 
         return x_r
 
@@ -895,6 +915,10 @@ class MIDAS(L.LightningModule):
                 transform=transform,
             )
 
+        self._check_configs(self.dims_x, self.configs)
+        self._check_values(self.datalist, self.configs)
+        self._warn_if_not_counts(self.datalist, self.configs)
+
         # Initialize VAE and Discriminator
         self.net = VAE(self.dims_x, self.dims_s, **self.configs)
         self.dsc = Discriminator(self.dims_x, self.dims_s, **self.configs)
@@ -905,6 +929,100 @@ class MIDAS(L.LightningModule):
 
         # Disable automatic optimization to manually control training steps. Always True.
         self.automatic_optimization = False
+
+    @staticmethod
+    def _check_configs(dims_x: Dict[str, list], configs: Dict[str, Any]) -> None:
+        """Raise an error if the configs do not describe every modality."""
+        for modality, chunks in dims_x.items():
+            required = [f'distribution_dec_{modality}']
+            if len(chunks) > 1:
+                required += [f'dims_before_enc_{modality}', f'dims_after_dec_{modality}']
+            missing = [key for key in required if key not in configs]
+            if missing:
+                raise ValueError(
+                    f"The configs have no {missing} for modality {modality!r}. Rename the "
+                    "modality to 'rna', 'adt' or 'atac' if it is one of these. Otherwise "
+                    "see 'Adding a new modality' in the documentation."
+                )
+            distribution_registry.get_loss(configs[f'distribution_dec_{modality}'])
+            if f'trsf_before_enc_{modality}' in configs:
+                transform_registry.get(configs[f'trsf_before_enc_{modality}'])
+
+    @staticmethod
+    def _check_values(datalist: List[Dataset], configs: Dict[str, Any]) -> None:
+        """Raise an error if count data has values that would turn the model into NaN."""
+        for dataset in datalist:
+            if not isinstance(dataset, MultiModalDataset):
+                continue
+            for modality, data in dataset.data.items():
+                if (
+                    not isinstance(data, adataDataset)
+                    or modality in dataset.transform
+                    or (configs.get(f'trsf_before_enc_{modality}') != 'log1p'
+                        and configs[f'distribution_dec_{modality}'] != 'POISSON')
+                    or data.data.size == 0
+                ):
+                    continue
+                # A NaN makes both comparisons false.
+                if not (data.data.min() >= 0 and data.data.max() < np.inf):
+                    raise ValueError(
+                        f"The data of modality {modality!r} has negative, infinite or NaN "
+                        "values. MIDAS needs raw counts in .X: do not scale or "
+                        "normalize the data before."
+                    )
+
+    @staticmethod
+    @rank_zero_only
+    def _warn_if_not_counts(datalist: List[Dataset], configs: Dict[str, Any]) -> None:
+        """Warn about normalized data, which train without an error but give worse results."""
+        normalized, lost = set(), set()
+        for dataset in datalist:
+            if not isinstance(dataset, MultiModalDataset):
+                continue
+            for modality, data in dataset.data.items():
+                if not isinstance(data, adataDataset):
+                    continue
+                sample = data.data[:1000]  # enough to tell, and fast
+                if dataset.transform.get(modality) == 'binarize':
+                    if ((sample > 0) & (sample <= 0.5)).any():
+                        lost.add(modality)
+                elif (
+                    modality not in dataset.transform
+                    and configs[f'distribution_dec_{modality}'] == 'POISSON'
+                    and (sample != np.rint(sample)).any()
+                ):
+                    normalized.add(modality)
+        for modality in sorted(normalized):
+            logger.warning(
+                "The data of modality %r are not integers. MIDAS models raw counts and gives worse "
+                "results for normalized or log-transformed data. If the counts are in a layer, use "
+                "them: mdata[%r].X = mdata[%r].layers['counts']", modality, modality, modality,
+            )
+        for modality in sorted(lost):
+            logger.warning(
+                "The data of modality %r have values between 0 and 0.5, which binarization sets to "
+                "0. Use raw counts or 0/1 values in .X, not normalized data such as TF-IDF.", modality,
+            )
+
+    def _set_modality_order(self, dims_x: Dict[str, list]) -> None:
+        """
+        Use the modality order of ``dims_x``, the dimensions of a saved model.
+
+        The decoder has one output layer for all modalities and splits it in the
+        order of ``dims_x``. Weights trained with another order would load without
+        an error, but e.g. RNA would be read from the output for ADT.
+        """
+        dims_x = {m: list(map(int, chunks)) for m, chunks in dims_x.items()}
+        if dims_x != {m: list(map(int, chunks)) for m, chunks in self.dims_x.items()}:
+            raise ValueError(
+                f'The saved model has the feature dimensions {dims_x}, but this model has '
+                f'{dict(self.dims_x)}. Pass the saved ones as dims_x to MIDAS.setup_mudata.'
+            )
+        self.dims_x = dims_x
+        self.mods = list(dims_x)
+        dims_h = {m: self.net.dims_h[m] for m in dims_x}
+        for module in (self.net, self.net.encoder, self.net.decoder):
+            module.dims_x, module.dims_h = dims_x, dims_h
 
     def _init_from_mdata(
         self,
@@ -933,7 +1051,7 @@ class MIDAS(L.LightningModule):
             configs = dict(configs)
 
         batch_key = setup['batch_key']
-        dims_x = {m: list(map(int, v)) for m, v in setup['dims_x'].items()}
+        dims_x = registered_dims_x(mdata)
 
         atac_dims = dims_x.get('atac')
         if atac_dims is not None and len(atac_dims) == 1:
@@ -946,7 +1064,9 @@ class MIDAS(L.LightningModule):
                 raise ValueError(
                     'Invalid ATAC configuration: both "dims_before_enc_atac" and '
                     '"dims_after_dec_atac" are present in configs, but '
-                    'len(dims_x["atac"]) == 1.'
+                    'len(dims_x["atac"]) == 1. Pass the number of peaks per chromosome '
+                    'to MIDAS.setup_mudata, e.g. dims_x={"atac": [2897, 2007, ...]}, or '
+                    'remove these settings from configs to encode all peaks together.'
                 )
 
         # ATAC is binarized by default — that is the recommended setting and
@@ -983,6 +1103,7 @@ class MIDAS(L.LightningModule):
         self.sampler_type = sampler_type
         self.viz_umap_tb = viz_umap_tb
         self._mdata = mdata
+        self._cell_names = [next(iter(d.values())).obs_names for d in data]
 
     @staticmethod
     def setup_mudata(
@@ -999,7 +1120,9 @@ class MIDAS(L.LightningModule):
         Parameters:
             mdata : MuData
                 Multi-modal data. Each modality (``mdata[m]``) must contain
-                ``batch_key`` in its ``.obs``.
+                ``batch_key`` in its ``.obs``. Cells are paired across
+                modalities by ``obs_names``, so a cell needs the same name in
+                all its modalities, and different cells need different names.
             batch_key : str
                 Column in each modality's ``.obs`` that identifies the
                 source batch.
@@ -1025,6 +1148,20 @@ class MIDAS(L.LightningModule):
                 f"Available columns per modality: {avail}"
             )
 
+        labels = batch_labels(mdata, batch_key)
+        cells = pd.concat([labels[m].astype(str) for m in mdata.mod])
+        cells = pd.DataFrame({'name': cells.index, 'batch': cells.values}).drop_duplicates()
+        repeated = cells.loc[cells['name'].duplicated(), 'name'].tolist()
+        repeated += [name for m in mdata.mod for name in mdata[m].obs_names[mdata[m].obs_names.duplicated()]]
+        if repeated:
+            raise ValueError(
+                f"{len(set(repeated))} names in .obs_names stand for more than one cell, "
+                f"e.g. {repeated[0]!r}. MIDAS identifies cells by name. If barcodes repeat "
+                "across batches, add the batch to the names of each AnnData before "
+                f"building the MuData: adata.obs_names = adata.obs[{batch_key!r}].astype(str) "
+                "+ '_' + adata.obs_names"
+            )
+
         if dims_x is None:
             dims_x = {m: [int(mdata[m].n_vars)] for m in mdata.mod}
         else:
@@ -1048,15 +1185,16 @@ class MIDAS(L.LightningModule):
 
         batch_names = []
         for m in mdata.mod:
-            batch_names.extend(mdata[m].obs[batch_key].astype(str).unique().tolist())
+            batch_names.extend(labels[m].astype(str).unique().tolist())
         batch_names = sorted(set(batch_names))
 
         mdata.uns['_scmidas'] = {
             'batch_key': batch_key,
             'dims_x': dims_x,
             'batch_names': batch_names,
-            'mods': list(mdata.mod.keys()),
-            'version': 1,
+            # The order of dims_x matters, and .h5mu files do not keep it.
+            'mods': list(dims_x),
+            'version': 2,
         }
         logger.info(
             "setup_mudata: batch_key='%s', batches=%s, modalities=%s, dims_x=%s",
@@ -1162,8 +1300,9 @@ class MIDAS(L.LightningModule):
             raise ValueError('Failed to concatenate datasets. Please check the input datalist.') from e
 
         # Under DDP the ranks must split each batch, so there the DDP sampler is
-        # the only correct choice, whatever ``sampler_type`` says.
-        if self.sampler_type == 'ddp' or (dist.is_available() and dist.is_initialized()):
+        # the only correct choice, and without DDP it cannot work. So
+        # ``sampler_type`` is not needed.
+        if dist.is_available() and dist.is_initialized():
             logger.info('Using Distributed Data Parallel (DDP) sampler.')
             sampler = MyDistributedSampler(
                 dataset, seed=shared_seed(self.device), batch_size=self.batch_size, n_max=self.n_max
@@ -1212,16 +1351,19 @@ class MIDAS(L.LightningModule):
         if getattr(self, 'load_optimizer_state', False):
             self.net_optim.load_state_dict(self.loaded_net_optim_state)
             self.dsc_optim.load_state_dict(self.loaded_dsc_optim_state)
+            # Only for the first training: later the state would be outdated.
+            self.load_optimizer_state = False
 
         return [self.net_optim, self.dsc_optim]
 
     def on_train_start(self):
         """
-        Give each DDP rank its own random numbers.
+        Switch to training mode and give each DDP rank its own random numbers.
 
         ``seed_everything`` puts all ranks in the same random state. They would
         then use the same latent noise and dropout masks for different cells.
         """
+        self.train(True)
         if is_distributed():
             torch.manual_seed(shared_seed(self.device) + dist.get_rank())
 
@@ -1314,11 +1456,36 @@ class MIDAS(L.LightningModule):
         loss_dsc = self.calc_dsc_loss(s_pred, targets) * self.lam_dsc * weight
         self.update_model(loss_dsc, self.dsc, self.dsc_optim, self.grad_clip)
 
-    def train(self, **kwargs):
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        """
+        Stop after ``max_steps`` batches.
+
+        Lightning counts steps of its own optimizer wrappers, which MIDAS does not
+        use, so it would never stop.
+        """
+        max_steps = self.trainer.max_steps
+        if max_steps != -1 and self.trainer.fit_loop.total_batch_idx + 1 >= max_steps:
+            self.trainer.should_stop = True
+
+    def train(self, mode: Optional[bool] = None, **kwargs):
+        """
+        Train the model.
+
+        Parameters:
+            mode : bool, optional
+                Only for PyTorch, whose ``train(mode)`` and ``eval()`` switch
+                between training and evaluation mode. If given, nothing is trained.
+            **kwargs
+                Forwarded to ``lightning.Trainer``, e.g. ``max_epochs``,
+                ``accelerator`` and ``devices``.
+        """
+        if mode is not None:
+            return super().train(mode)
         trainer = L.Trainer(**kwargs)
         trainer.fit(model=self)
 
     @rank_zero_only
+    @_keep_training_mode
     def predict(
         self,
         return_in_memory: bool = True,
@@ -1345,7 +1512,10 @@ class MIDAS(L.LightningModule):
             - If `return_in_memory=False`, prediction tensors will not accumulate in RAM,
             making this method suitable for very large datasets.
             - If `save_dir` is provided, predictions are written incrementally to disk
-            per mini-batch.
+            per mini-batch. Results of an earlier run for the same batch and variable
+            are replaced.
+            - After training, the device of the training is used, otherwise a GPU if
+            there is one.
             - If `batch_correct=True`, a second pass over the dataset is performed:
 
                 Pass 1:
@@ -1436,7 +1606,10 @@ class MIDAS(L.LightningModule):
             KeyError
                 If required prediction fields are missing.
         """
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self._trainer is not None:
+            device = self._trainer.strategy.root_device
+        else:
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if verbose:
             logger.info(f"Predicting using device: {device}")
         model = self.net.to(device).eval()
@@ -1720,9 +1893,7 @@ class MIDAS(L.LightningModule):
         out = self.predict(joint_latent=True, verbose=verbose)
 
         pieces: List['np.ndarray'] = []
-        cell_ids: List[str] = []
-        batch_key = target.uns['_scmidas']['batch_key']
-        for batch_id, batch_name in enumerate(self.batch_names):
+        for batch_name in self.batch_names:
             block = out[batch_name]
             if kind == 'c':
                 z = block['z_c']['joint']
@@ -1731,37 +1902,42 @@ class MIDAS(L.LightningModule):
             else:
                 z = np.concatenate([block['z_c']['joint'], block['z_u']['joint']], axis=1)
             pieces.append(z)
-            # cell IDs: first modality in this batch's combs (matches MultiModalDataset
-            # iteration order, which sets per-batch sample order via `len(first mod)`)
-            first_mod = self.combs[batch_id][0]
-            mask = target[first_mod].obs[batch_key].astype(str) == str(batch_name)
-            ids = target[first_mod].obs_names[mask].tolist()
-            if len(ids) != z.shape[0]:
-                raise RuntimeError(
-                    f"Latent stitching mismatch for batch {batch_name!r}: "
-                    f"expected {len(ids)} cells from modality {first_mod!r}, "
-                    f"got latent of shape {z.shape}."
-                )
-            cell_ids.extend(ids)
+        return self._align_to_mdata(pieces, target, 'latent representation')
 
-        z_full = np.vstack(pieces)
-        id_to_row = {cid: i for i, cid in enumerate(cell_ids)}
-        n_obs = target.n_obs
-        out_arr = np.full((n_obs, z_full.shape[1]), np.nan, dtype=z_full.dtype)
-        missing: List[str] = []
-        for i, cid in enumerate(target.obs_names):
-            row = id_to_row.get(cid)
-            if row is None:
-                missing.append(cid)
-            else:
-                out_arr[i] = z_full[row]
-        if missing:
-            logger.warning(
-                "%d cells in mdata.obs_names have no latent representation "
-                "(first few: %s). Their rows are NaN.",
-                len(missing), missing[:3],
+    def _align_to_mdata(self, pieces: List['np.ndarray'], target: "MuData", what: str) -> 'np.ndarray':
+        """Stack one array per batch and order the rows like ``target.obs_names``."""
+        cell_names = getattr(self, '_cell_names', None)
+        if cell_names is None:  # not built from a MuData: assume the cells of target
+            batch_key = target.uns['_scmidas']['batch_key']
+            cell_names = []
+            for batch_name, comb in zip(self.batch_names, self.combs):
+                obs = target[comb[0]].obs
+                cell_names.append(obs.index[obs[batch_key].astype(str) == str(batch_name)])
+        for batch_name, names, piece in zip(self.batch_names, cell_names, pieces):
+            if len(names) != len(piece):
+                raise RuntimeError(
+                    f"Batch {batch_name!r} has {len(piece)} cells in the model but "
+                    f"{len(names)} cells in mdata."
+                )
+
+        names = pd.Index(np.concatenate([np.asarray(n, dtype=object) for n in cell_names]))
+        if not names.is_unique:
+            raise ValueError(
+                f"Several cells have the same name, e.g. {names[names.duplicated()][0]!r}, so the "
+                f"{what} cannot be matched to mdata.obs_names. Use predict() to get it per "
+                "batch, or make the names unique, see MIDAS.setup_mudata."
             )
-        return out_arr
+        stacked = np.vstack(pieces)
+        rows = names.get_indexer(target.obs_names)
+        aligned = np.full((target.n_obs, stacked.shape[1]), np.nan, dtype=stacked.dtype)
+        found = rows >= 0
+        aligned[found] = stacked[rows[found]]
+        if not found.all():
+            logger.warning(
+                "%d cells in mdata.obs_names have no %s (first few: %s). Their rows are NaN.",
+                (~found).sum(), what, target.obs_names[~found][:3].tolist(),
+            )
+        return aligned
 
     @rank_zero_only
     def get_imputed_values(
@@ -1812,46 +1988,8 @@ class MIDAS(L.LightningModule):
 
         out = self.predict(joint_latent=False, impute=True, verbose=verbose)
 
-        pieces: List['np.ndarray'] = []
-        cell_ids: List[str] = []
-        batch_key = target.uns['_scmidas']['batch_key']
-        for batch_id, batch_name in enumerate(self.batch_names):
-            block = out[batch_name].get('x_impt', {})
-            if modality not in block:
-                raise RuntimeError(
-                    f"predict(impute=True) did not write x_impt[{modality!r}] "
-                    f"for batch {batch_name!r}; cannot stitch."
-                )
-            x = block[modality]
-            pieces.append(x)
-            first_mod = self.combs[batch_id][0]
-            mask = target[first_mod].obs[batch_key].astype(str) == str(batch_name)
-            ids = target[first_mod].obs_names[mask].tolist()
-            if len(ids) != x.shape[0]:
-                raise RuntimeError(
-                    f"Imputation stitching mismatch for batch {batch_name!r}: "
-                    f"expected {len(ids)} cells from modality {first_mod!r}, "
-                    f"got x_impt of shape {x.shape}."
-                )
-            cell_ids.extend(ids)
-
-        x_full = np.vstack(pieces)
-        id_to_row = {cid: i for i, cid in enumerate(cell_ids)}
-        out_arr = np.full((target.n_obs, x_full.shape[1]), np.nan, dtype=x_full.dtype)
-        missing: List[str] = []
-        for i, cid in enumerate(target.obs_names):
-            row = id_to_row.get(cid)
-            if row is None:
-                missing.append(cid)
-            else:
-                out_arr[i] = x_full[row]
-        if missing:
-            logger.warning(
-                "%d cells in mdata.obs_names have no imputed value "
-                "(first few: %s). Their rows are NaN.",
-                len(missing), missing[:3],
-            )
-        return out_arr
+        pieces = [out[batch_name]['x_impt'][modality] for batch_name in self.batch_names]
+        return self._align_to_mdata(pieces, target, 'imputed value')
 
     def on_train_epoch_end(self):
         """
@@ -1886,6 +2024,13 @@ class MIDAS(L.LightningModule):
         checkpoint_path = os.path.join(self.save_model_path, checkpoint_filename)
         self.save_checkpoint(checkpoint_path)
         
+    def _optimizer_state(self, name: str) -> Optional[Dict[str, Any]]:
+        """State of the ``'net'`` or ``'dsc'`` optimizer, or None before any training."""
+        if getattr(self, 'load_optimizer_state', False):  # loaded, but not trained since
+            return getattr(self, f'loaded_{name}_optim_state')
+        optimizer = getattr(self, f'{name}_optim', None)
+        return None if optimizer is None else optimizer.state_dict()
+
     @rank_zero_only
     def save(self, dir_path: str, *, overwrite: bool = False) -> None:
         """Save this MIDAS model to a directory.
@@ -1919,8 +2064,8 @@ class MIDAS(L.LightningModule):
         state = {
             'net': self.net.state_dict(),
             'dsc': self.dsc.state_dict(),
-            'optim_net': self.net_optim.state_dict() if hasattr(self, 'net_optim') else None,
-            'optim_dsc': self.dsc_optim.state_dict() if hasattr(self, 'dsc_optim') else None,
+            'optim_net': self._optimizer_state('net'),
+            'optim_dsc': self._optimizer_state('dsc'),
             'configs': self.configs,
             'epoch': int(getattr(self, 'current_epoch', 0)) + int(getattr(self, 'start_epoch', 0)),
         }
@@ -1954,14 +2099,16 @@ class MIDAS(L.LightningModule):
 
         If ``mdata`` has not been registered (no ``_scmidas`` in
         ``mdata.uns``), this method auto-registers it using the
-        ``batch_key`` saved alongside the model.
+        ``batch_key`` and ``dims_x`` saved alongside the model.
 
         Parameters:
             dir_path : str
                 Directory written by :meth:`save`.
             mdata : MuData
                 Multi-modal data the model was trained on (or a query
-                dataset with the same modality structure).
+                dataset with the same modality structure). Batches are matched
+                to those of the training by position; a warning shows the
+                matches if their names differ.
             **kwargs : Any
                 Forwarded to :class:`MIDAS` (e.g. ``batch_size``,
                 ``save_model_path``).
@@ -1978,19 +2125,34 @@ class MIDAS(L.LightningModule):
         if not model_pt.exists():
             raise FileNotFoundError(f"Missing {model_pt}; not a MIDAS save directory.")
 
+        saved = json.loads(setup_json.read_text()) if setup_json.exists() else None
         if '_scmidas' not in mdata.uns:
-            if not setup_json.exists():
+            if saved is None:
                 raise RuntimeError(
                     f"mdata is not registered and {setup_json} is missing. "
                     "Call scmidas.MIDAS.setup_mudata(mdata, batch_key=...) "
                     "before MIDAS.load(...)."
                 )
-            with open(setup_json) as f:
-                saved = json.load(f)
-            cls.setup_mudata(mdata, batch_key=saved.get('batch_key', 'batch'))
+            cls.setup_mudata(
+                mdata, batch_key=saved.get('batch_key') or 'batch', dims_x=saved['dims_x'],
+            )
 
-        state = torch.load(str(model_pt), weights_only=False)
+        # The model may have been saved from a GPU that this machine does not have.
+        state = torch.load(str(model_pt), weights_only=False, map_location='cpu')
         model = cls(mdata, configs=state.get('configs'), **kwargs)
+        if saved is not None:
+            model._set_modality_order(saved['dims_x'])
+            old, new = saved['batch_names'], list(map(str, model.batch_names))
+            if saved['dims_s'] != model.dims_s:
+                raise ValueError(
+                    f'The model was trained on the batches {old}, but mdata has {new}. The number '
+                    f'of batches per modality must be the same: {saved["dims_s"]}, not {model.dims_s}.'
+                )
+            if old != new:
+                logger.warning(
+                    'The batches of mdata have other names than those of the training. They are '
+                    'treated as: %s', ', '.join(f'{n} = {o}' for n, o in zip(new, old)),
+                )
         model.net.load_state_dict(state['net'])
         model.dsc.load_state_dict(state['dsc'])
         if state.get('optim_net') is not None:
@@ -2022,8 +2184,9 @@ class MIDAS(L.LightningModule):
         checkpoint_data = {
             'net': self.net.state_dict(),          # State dictionary of the main model
             'dsc': self.dsc.state_dict(),          # State dictionary of the discriminator
-            'optim_net': self.net_optim.state_dict(),  # State dictionary of the main optimizer
-            'optim_dsc': self.dsc_optim.state_dict()   # State dictionary of the discriminator optimizer
+            'optim_net': self._optimizer_state('net'),  # State dictionary of the main optimizer
+            'optim_dsc': self._optimizer_state('dsc'),  # State dictionary of the discriminator optimizer
+            'dims_x': {m: list(map(int, v)) for m, v in self.dims_x.items()},  # The order matters
         }
 
         # Save the state dictionary to the specified path
@@ -2043,6 +2206,12 @@ class MIDAS(L.LightningModule):
                 Indicate how many epoch the model has been trained.
             kwargs : Dict[str, Any]
                 Additional configurations for torch.load().
+
+        Notes:
+            Checkpoints written before version 0.3.3 do not contain the order of
+            the modalities. The model must then list them in the same order in
+            ``dims_x`` as the one that wrote the checkpoint.
+
         Raises:
             AssertionError:
                 If the provided checkpoint path does not exist.
@@ -2051,14 +2220,17 @@ class MIDAS(L.LightningModule):
         assert os.path.exists(checkpoint_path), f'Checkpoint path "{checkpoint_path}" does not exist.'
 
         # Load the checkpoint file
+        kwargs.setdefault('map_location', 'cpu')
         checkpoint_data = torch.load(checkpoint_path, weights_only=True, **kwargs)
+        if 'dims_x' in checkpoint_data:
+            self._set_modality_order(checkpoint_data['dims_x'])
 
         # Load the model state dictionaries
         self.net.load_state_dict(checkpoint_data['net'])
         self.dsc.load_state_dict(checkpoint_data['dsc'])
 
         # Load the optimizer state dictionaries
-        self.load_optimizer_state = True
+        self.load_optimizer_state = checkpoint_data['optim_net'] is not None
         self.loaded_net_optim_state = checkpoint_data['optim_net']
         self.loaded_dsc_optim_state = checkpoint_data['optim_dsc']
     
@@ -2068,7 +2240,7 @@ class MIDAS(L.LightningModule):
     def get_emb_umap(
         self,
         pred_dir: str = None,
-        pred_format: str = None, #'npy' or 'csv'
+        pred_format: str = 'npy', #'npy' or 'csv'
         save_dir: str = None,
         drop_c_umap: bool = False,
         drop_u_umap: bool = False,
@@ -2095,7 +2267,7 @@ class MIDAS(L.LightningModule):
                 `predict_streaming()`. If None, predictions will be generated on-the-fly
                 using `self.predict()`.
 
-            pred_format : {"npy", "csv"}, optional
+            pred_format : {"npy", "csv"}, default="npy"
                 File format of saved prediction files when loading from disk.
                 Only used when `pred_dir` is provided.
 
@@ -2310,7 +2482,14 @@ class MIDAS(L.LightningModule):
                     logger.info(f" - UMAP plot saved to: {fig_save_path}")
 
             if getattr(self, "logger", None) is not None and getattr(self, "viz_umap_tb", False):
-                self.logger.experiment.add_figure(file_name, fig, self.current_epoch + self.start_epoch)
+                if hasattr(self.logger.experiment, 'add_figure'):
+                    self.logger.experiment.add_figure(file_name, fig, self.current_epoch + self.start_epoch)
+                else:
+                    logger.warning(
+                        'viz_umap_tb=True needs a TensorBoardLogger, but the logger is a %s. Install '
+                        'tensorboard to use it. The UMAPs are only saved as files, in %s.',
+                        type(self.logger).__name__, save_dir,
+                    )
 
             all_adata.append(adata)
         if verbose:
@@ -2537,17 +2716,14 @@ class MIDAS(L.LightningModule):
             # Get the appropriate loss function based on the modality's decoder distribution
             loss_fn = distribution_registry.get_loss(dist[f'distribution_dec_{modality}'])
 
-            # Check if there is an event-specific mask for the modality
+            # Mixed precision is off here because PyTorch does not allow BCELoss in it.
+            with torch.autocast(s.device.type, enabled=False):
+                loss = loss_fn(full_precision(x_r_pre[modality]), full_precision(x_original))
+
+            # Apply the mask, if there is one for this modality
             if modality in e:
-                # Apply event-specific mask to the reconstruction loss
-                losses[f'recon_loss/{modality}'] = (
-                    loss_fn(x_r_pre[modality], x_original) * e[modality]
-                ).sum() * lam[f'lam_recon_{modality}']
-            else:
-                # Compute the reconstruction loss without a mask
-                losses[f'recon_loss/{modality}'] = (
-                    loss_fn(x_r_pre[modality], x_original)
-                ).sum() * lam[f'lam_recon_{modality}']
+                loss = loss * e[modality]
+            losses[f'recon_loss/{modality}'] = loss.sum() * lam.get(f'lam_recon_{modality}', 1)
 
         # Compute reconstruction loss for batch labels, if provided
         if s_r_pre is not None:
@@ -2562,9 +2738,10 @@ class MIDAS(L.LightningModule):
 
     @staticmethod
     def get_info_from_mdata(mdata, batch_key='batch'):
+        labels = batch_labels(mdata, batch_key)
         batch_names = []
         for k in mdata.mod.keys():
-            batch_names.extend(np.unique(mdata[k].obs[batch_key]).tolist())
+            batch_names.extend(np.unique(labels[k]).tolist())
         batch_names = np.unique(batch_names)
         data = []
         mask = []
@@ -2572,13 +2749,44 @@ class MIDAS(L.LightningModule):
             t = {}
             mt = {}
             for m in mdata.mod.keys():
-                if b in mdata[m].obs[batch_key].values:
-                    t[m] = mdata[m][mdata[m].obs[batch_key]==b]
+                if b in labels[m].values:
+                    t[m] = mdata[m][(labels[m] == b).values]
                 if f'mask_{b}' in mdata[m].uns:
                     mt[m] = mdata[m].uns[f'mask_{b}']
-            data.append(t)
+            data.append(MIDAS._pair_cells(t, b))
             mask.append(mt)
         return data, mask, batch_names
+
+    @staticmethod
+    def _pair_cells(adatas: Dict[str, AnnData], batch_name: Any) -> Dict[str, AnnData]:
+        """
+        Put the cells of one batch into the same order in all modalities.
+
+        The model takes row i of every modality as the same cell.
+        """
+        paired = {}
+        for modality, adata in adatas.items():
+            if not paired:
+                first, names = modality, adata.obs_names
+            elif not adata.obs_names.equals(names):
+                n_first = (~names.isin(adata.obs_names)).sum()
+                n_other = (~adata.obs_names.isin(names)).sum()
+                if n_first or n_other:
+                    raise ValueError(
+                        f"The modalities of batch {str(batch_name)!r} have different cells: {n_first} "
+                        f"are only in {first!r} and {n_other} only in {modality!r}. Cells are "
+                        "matched by .obs_names, and all cells of a batch need the same "
+                        "modalities. Remove the other cells, or give them their own batch "
+                        "name. If they are the same cells, give them the same .obs_names."
+                    )
+                if not (names.is_unique and adata.obs_names.is_unique):
+                    raise ValueError(
+                        f"Batch {str(batch_name)!r} has several cells with the same name in "
+                        ".obs_names, so its modalities cannot be matched."
+                    )
+                adata = adata[names]
+            paired[modality] = adata
+        return paired
 
     @staticmethod
     def get_info_from_dir(dir_path: str, format: str):
@@ -2668,7 +2876,7 @@ class MIDAS(L.LightningModule):
                         mask_dir = os.path.join(batch_path, 'mask')
                         for file in os.listdir(vec_dir):
                             data_batch[file] = os.path.join(vec_dir, file)
-                        for file in os.listdir(mask_dir):
+                        for file in os.listdir(mask_dir) if os.path.isdir(mask_dir) else []:
                             mask_batch[file[:-4]] = os.path.join(mask_dir, file)
 
                 elif format in ['csv', 'mtx']:
@@ -2676,8 +2884,8 @@ class MIDAS(L.LightningModule):
                         mat_dir = os.path.join(batch_path, 'mat')
                         mask_dir = os.path.join(batch_path, 'mask')
                         for file in os.listdir(mat_dir):
-                            data_batch[file[:-4]] = os.path.join(mat_dir, file)
-                        for file in os.listdir(mask_dir):
+                            data_batch[file.removesuffix('.gz')[:-4]] = os.path.join(mat_dir, file)
+                        for file in os.listdir(mask_dir) if os.path.isdir(mask_dir) else []:
                             mask_batch[file[:-4]] = os.path.join(mask_dir, file)
 
                 data.append(data_batch)
@@ -2759,7 +2967,7 @@ class MIDAS(L.LightningModule):
         cls.load_optimizer_state = False
         
         # Finalize configuration and return the class instance
-        return cls.configure_data(
+        model = cls.configure_data(
             configs, 
             datalist, 
             dims_x,
@@ -2773,6 +2981,8 @@ class MIDAS(L.LightningModule):
             n_save=n_save,
             **kwargs
         )
+        model._cell_names = [next(iter(d.values())).obs_names for d in data]
+        return model
 
     @classmethod
     def configure_data_from_dir(cls,
@@ -2818,9 +3028,18 @@ class MIDAS(L.LightningModule):
             >>> configs = load_config()
             >>> dir_path = 'XXX'
             >>> transform = {'atac': 'binarize'}
-            >>> model = MIDAS.configure_data_from_dir(configs, dir_path, transform)
+            >>> model = MIDAS.configure_data_from_dir(configs, dir_path, transform=transform)
 
         """
+        import warnings
+        warnings.warn(
+            "MIDAS.configure_data_from_dir is deprecated; use "
+            "scmidas.datasets.from_dir(dir_path) followed by "
+            "MIDAS.setup_mudata(mdata, dims_x=mdata.uns['feat_dims']) and "
+            "MIDAS(mdata, ...) instead. configure_data_from_dir will be "
+            "removed in 0.4.0.",
+            DeprecationWarning, stacklevel=2,
+        )
         # Extract data, mask, and feature dimensions from the directory
         data, mask, dims_x, batch_names = cls.get_info_from_dir(dir_path, format)
 

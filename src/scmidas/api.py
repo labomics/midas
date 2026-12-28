@@ -8,6 +8,7 @@ import mudata as mu
 
 from .config import load_config
 from .model import MIDAS
+from .utils import registered_dims_x
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,8 @@ def integrate(
     mdata: mu.MuData,
     *,
     batch_key: str = 'batch',
+    dims_x: Optional[dict[str, list]] = None,
+    configs: Optional[dict[str, Any]] = None,
     max_epochs: Optional[int] = None,
     batch_size: Optional[int] = None,
     accelerator: str = 'auto',
@@ -62,6 +65,16 @@ def integrate(
         batch_key : str
             Column in each modality's ``.obs`` that identifies the
             source batch.
+        dims_x : dict, optional
+            Feature dimensions per modality, see ``MIDAS.setup_mudata``.
+            Needed for ATAC, e.g. ``{'atac': [2897, 2007, ...]}`` for the
+            number of peaks per chromosome. Default: those of an earlier
+            ``MIDAS.setup_mudata`` call, if they still fit.
+        configs : dict, optional
+            Model configs, see ``scmidas.load_config``. Default: the default
+            configs, which are those of the paper. Without ``max_epochs``, the
+            learning rate is tuned for the short quickstart training (3e-4
+            instead of 1e-4). In long trainings it mixes batches less well.
         max_epochs : int, optional
             Training epochs. Default 65 (quickstart-tuned). For real
             data, override with 1000-2000.
@@ -94,22 +107,34 @@ def integrate(
         import lightning as L
         L.seed_everything(seed, verbose=False)
 
-    configs = load_config()
-    configs['lr_net'] = _QUICKSTART_DEFAULTS['lr_net']
-    configs['lr_dsc'] = _QUICKSTART_DEFAULTS['lr_dsc']
+    if configs is None:
+        configs = load_config()
+        if max_epochs is None:
+            configs['lr_net'] = _QUICKSTART_DEFAULTS['lr_net']
+            configs['lr_dsc'] = _QUICKSTART_DEFAULTS['lr_dsc']
 
     bsz = batch_size if batch_size is not None else _QUICKSTART_DEFAULTS['batch_size']
     eps = max_epochs if max_epochs is not None else _QUICKSTART_DEFAULTS['max_epochs']
 
     logger.info(
-        'scmidas.integrate(): toy-tuned defaults — '
-        'batch_size=%d, max_epochs=%d, lr=%g. '
-        'For real datasets, override max_epochs (e.g. 2000) '
-        'and consider batch_size=256.',
-        bsz, eps, _QUICKSTART_DEFAULTS['lr_net'],
+        'scmidas.integrate(): batch_size=%d, max_epochs=%d, lr=%g. '
+        'For real datasets, max_epochs=2000 and batch_size=256 are typical.',
+        bsz, eps, configs['lr_net'],
     )
 
-    MIDAS.setup_mudata(mdata, batch_key=batch_key)
+    if max_epochs is None and mdata.n_obs > 2000:
+        logger.warning(
+            'integrate() trains for only %d epochs by default, which is tuned for the quickstart '
+            'dataset. With %d cells, batches will be mixed less well than MIDAS can. Set '
+            'max_epochs, for example max_epochs=2000, batch_size=256.', eps, mdata.n_obs,
+        )
+
+    if dims_x is None and '_scmidas' in mdata.uns:
+        dims_x = {
+            m: chunks for m, chunks in registered_dims_x(mdata).items()
+            if m in mdata.mod and sum(chunks) == mdata[m].n_vars
+        }
+    MIDAS.setup_mudata(mdata, batch_key=batch_key, dims_x=dims_x)
     model = MIDAS(
         mdata,
         configs=configs,

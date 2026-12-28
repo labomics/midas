@@ -63,7 +63,8 @@ def from_dir(
         dir_path/
             feat/feat_dims.toml          # per-modality chunk sizes
             <batch>/
-                cell_names.csv           # cell IDs (1 column, no header beyond default)
+                cell_names.csv           # cell IDs (1 column, no header beyond default); if one
+                                         # repeats, "<batch>_" is added to all of them
                 mat/<modality>.mtx       # (n_cells, n_features), Matrix Market
                 mask/<modality>.csv      # 1-row CSV, n_features columns (0/1 mask)
             ...
@@ -124,14 +125,22 @@ def from_dir(
     if not batch_dirs:
         raise ValueError(f"No batch directories found under {p}.")
 
+    # Barcodes can repeat across batches. The same name in two batches would mean
+    # the same cell to MuData, so add the batch name to all of them in that case.
+    names_per_batch = {}
+    for bd in batch_dirs:
+        cn_path = bd / 'cell_names.csv'
+        if cn_path.exists():
+            names_per_batch[bd.name] = pd.read_csv(cn_path, index_col=0).iloc[:, 0].astype(str).tolist()
+    all_names = [name for names in names_per_batch.values() for name in names]
+    if len(set(all_names)) < len(all_names):
+        names_per_batch = {b: [f'{b}_{name}' for name in names] for b, names in names_per_batch.items()}
+
     per_mod = {m: {'mats': [], 'cells': [], 'batches': [], 'masks': {}} for m in modalities}
 
     for bd in batch_dirs:
         b = bd.name
-        cn_path = bd / 'cell_names.csv'
-        explicit_cell_names = None
-        if cn_path.exists():
-            explicit_cell_names = pd.read_csv(cn_path, index_col=0).iloc[:, 0].astype(str).tolist()
+        explicit_cell_names = names_per_batch.get(b)
         mat_dir = bd / 'mat'
         mask_dir = bd / 'mask'
 
@@ -144,7 +153,7 @@ def from_dir(
             if explicit_cell_names is not None:
                 if n != len(explicit_cell_names):
                     raise ValueError(
-                        f"{mat_file}: rows={n} but {cn_path} has {len(explicit_cell_names)} cells."
+                        f"{mat_file}: rows={n} but {bd / 'cell_names.csv'} has {len(explicit_cell_names)} cells."
                     )
                 cell_names = explicit_cell_names
             else:
