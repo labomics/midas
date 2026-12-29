@@ -76,15 +76,15 @@ def test_encoder_forward_does_not_mutate_inputs():
 # ``'batch_%d'`` (the old broken comprehension).
 # ---------------------------------------------------------------------------
 def test_configure_data_default_batch_names_are_unique():
-    """Test the default-batch-names branch in isolation, without exercising
-    the full DataLoader / Trainer pipeline."""
-    n = 4
-    expected = [f"batch_{i}" for i in range(n)]
-    # Re-derive the same expression used in MIDAS.configure_data so this
-    # test fails loudly if someone reverts the f-string back to '%d'.
-    derived = [f"batch_{i}" for i in range(n)]
-    assert derived == expected
-    assert len(set(derived)) == n  # all distinct
+    import scmidas
+
+    mdata = scmidas.datasets.quickstart()
+    scmidas.MIDAS.setup_mudata(mdata)
+    model = scmidas.MIDAS(mdata)
+    legacy = scmidas.MIDAS.configure_data(
+        model.configs, model.datalist, model.dims_x, model.dims_s, model.s_joint, model.combs,
+    )
+    assert legacy.batch_names == ["batch_0", "batch_1", "batch_2", "batch_3"]
 
 
 # ---------------------------------------------------------------------------

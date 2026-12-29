@@ -43,15 +43,17 @@ distributions. Both registries are extensible for new modalities.
 Transformations
 ^^^^^^^^^^^^^^^
 
-A transformation is a pair ``(forward, inverse)`` applied around the
-encoder/decoder so the model sees a numerically convenient
-representation while still reconstructing the original counts.
+A transformation is applied to the data before the encoder, so that the
+encoder sees numerically convenient values. It is registered as a pair
+``(forward, inverse)``. MIDAS itself does not call the inverse: the
+reconstruction loss compares the decoder output with the original data,
+so the scale of the output depends on the distribution, see below.
 
 Built-in pairs:
 
 - **binarize**
 
-  - Forward: ``x > 0`` (cast to binary).
+  - Forward: ``x > 0.5`` (cast to binary).
   - Inverse: identity.
   - Default for ATAC.
 
@@ -70,22 +72,26 @@ Built-in pairs:
     minibatch in ``__getitem__`` and **not** inverted on the output side
     (used e.g. for ATAC binarization).
   - ``configs['trsf_before_enc_<mod>']`` — applied inside the encoder
-    forward pass; the inverse is applied after the decoder, so the loss
-    is computed in the original count space.
+    forward pass only. The loss still uses the original data.
 
 Distributions
 ^^^^^^^^^^^^^
 
 A distribution registry entry bundles three pieces:
 
-- **Loss function** — the reconstruction loss.
-- **Sampling** — how to sample from the decoder's output parameters.
+- **Loss function** — the reconstruction loss, called with the activated
+  decoder output and the original data. It must return one value per
+  entry (``reduction='none'``).
+- **Sampling** — how to sample from the activated decoder output.
 - **Activation** — the activation applied to the decoder's final layer.
+  Its result is what ``predict`` returns as imputed values, so it should
+  be on the scale of the data.
 
 Built-in distributions:
 
 - **POISSON** — Poisson NLL loss; Poisson sampling; no output activation.
-  Default for RNA and ADT counts.
+  The decoder output is the log of the rate, and ``predict`` returns the
+  rate. Default for RNA and ADT counts.
 - **BERNOULLI** — binary cross-entropy loss; Bernoulli sampling; sigmoid
   output. Default for ATAC.
 
@@ -169,7 +175,7 @@ RNA
       - Description
     * - trsf_before_enc_rna
       - 'log1p'
-      - Apply log1p transformation before encoding. Exponential transformation will be applied after decoding.
+      - Apply log1p transformation before encoding. The decoder outputs log values, and predictions are their exponential.
     * - distribution_dec_rna
       - 'POISSON'
       - Poisson distribution assumption for decoder.
@@ -187,7 +193,7 @@ ADT
       - Description
     * - trsf_before_enc_adt
       - 'log1p'
-      - Apply log1p transformation before encoding. Exponential transformation will be applied after decoding.
+      - Apply log1p transformation before encoding. The decoder outputs log values, and predictions are their exponential.
     * - distribution_dec_adt
       - 'POISSON'
       - Poisson distribution assumption for decoder.
@@ -278,7 +284,7 @@ Loss Weights
       - Weight for variable `c`'s KLD loss.
     * - lam_kld_u
       - 5
-      - Weight for variable `u`'s KLD loss.
+      - Weight for variable `u`'s KLD loss (1 + `beta_x` = 1 + 4 in the paper).
     * - lam_kld
       - 1
       - Weight for total KLD loss.
@@ -304,8 +310,8 @@ Loss Weights
       - 1
       - Weight for ATAC reconstruction loss.
     * - lam_recon_s
-      - 1000
-      - Weight for batch IDs reconstruction loss.
+      - 1004
+      - Weight for batch IDs reconstruction loss (`gamma` + `beta_x` = 1000 + 4 in the paper).
 
 Discriminator Training
 -----------------------
@@ -365,12 +371,12 @@ Load the defaults, set the per-modality keys, and pass the dict to
 
     configs = load_config()
 
-    # Optional: a forward/inverse transformation pair applied around the
-    # encoder/decoder. Must already be in transform_registry (see Step 2).
+    # Optional: a transformation applied before the encoder. Must already
+    # be in transform_registry (see Step 2).
     configs['trsf_before_enc_<mod>'] = 'log1p'
 
-    # Optional: per-chunk encoder dimensions, e.g. when splitting by
-    # chromosome (as ATAC does).
+    # Only if split into chunks, e.g. by chromosome as ATAC is:
+    # per-chunk encoder and decoder dimensions.
     configs['dims_before_enc_<mod>'] = [512, 128]
     configs['dims_after_dec_<mod>']  = [128, 512]
 
@@ -393,8 +399,8 @@ Then provide your data on the MuData and pass ``dims_x`` to
     )
     model = scmidas.MIDAS(mdata, configs=configs)
 
-If the transformation or distribution name doesn't exist in the registry
-the constructor raises an error — register it first (Step 2).
+If the output distribution is missing, or a name doesn't exist in the
+registry, the constructor raises an error — register it first (Step 2).
 
 Step 2 — register a new transformation or distribution (if needed)
 ------------------------------------------------------------------

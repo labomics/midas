@@ -68,7 +68,8 @@ If you already have an :class:`AnnData` per modality, the bridge to MIDAS is one
 import mudata as mu
 import scmidas
 
-mdata = mu.MuData({'rna': adata_rna, 'adt': adata_adt})  # share a 'batch' obs column
+# Both need raw counts in .X, a 'batch' obs column, and the same obs_names for the same cells
+mdata = mu.MuData({'rna': adata_rna, 'adt': adata_adt})
 scmidas.MIDAS.setup_mudata(mdata, batch_key='batch')
 model = scmidas.MIDAS(mdata)
 model.train(max_epochs=2000)

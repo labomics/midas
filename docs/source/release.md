@@ -6,6 +6,115 @@ All notable changes to this project will be documented in this file.
 
 ## Version 0.3.x
 
+### v0.3.3 (2026-12-29)
+
+Fixes three problems that gave wrong results without an error, and many smaller
+ones. **Models trained with 0.3.2 give the same predictions**, bit for bit, unless you
+were affected by one of these problems. New trainings are not bit-identical to 0.3.2,
+because one loss weight now has the value of the paper, see below.
+
+*   **⚠️ Fixes — wrong results without an error**
+    *   **Cells are paired across modalities by `obs_names`**, as documented.
+        Before, row *i* of the RNA was paired with row *i* of the ADT, whatever
+        their names. All tutorial datasets and `datasets.from_dir` have the same
+        order in all modalities and are not affected, nor is data split from one
+        10x file. Your results are affected if, within a batch, the order differs.
+        To check:
+
+        ```python
+        for b in mdata['rna'].obs['batch'].unique():
+            rna, adt = (mdata[m].obs_names[mdata[m].obs['batch'] == b] for m in ('rna', 'adt'))
+            print(b, len(adt) == 0 or rna.equals(adt))   # False: train again with 0.3.3
+        ```
+    *   `MIDAS.load` and `load_checkpoint` keep the order of modalities of the
+        saved model. Before, imputed, batch-corrected and translated values could
+        belong to another modality if the MuData listed its modalities in another
+        order, for example after it was registered and then written to and read
+        from an `.h5mu` file. Latent representations were correct.
+        `.pt` files from `save_checkpoint` of earlier versions do not contain the
+        order; for them, `dims_x` must have the same order as in the training.
+    *   Training after a prediction uses dropout and latent sampling again. Before,
+        `train()` after `predict()`, `get_latent_representation()`,
+        `get_imputed_values()` or `integrate()`, also when fine-tuning a loaded
+        model, trained the network in evaluation mode.
+*   **⚠️ Change — weight of the batch-label loss is 1004, as in the paper**
+    *   In the paper, the weight is `gamma` + `beta_x` = 1000 + 4 (Eq. 30 and 23).
+        The package used 1000. The default of `lam_recon_s` is now 1004, and a training
+        step equals one of the original code (`reproducibility` branch) up to rounding.
+        On the RNA+ADT and RNA+ADT+ATAC tutorial data (200 epochs), batch mixing and the
+        agreement with cell types are the same with both values, within the
+        differences between random seeds.
+        To repeat a training of 0.3.2 bit for bit, set `lam_recon_s` to 1000 in `configs`.
+*   **⚠️ Change — learning rate of `integrate(max_epochs=...)`**
+    *   With `max_epochs`, `integrate()` now uses the learning rate of the paper
+        (1e-4), as the quickstart notebook said. Before, it always used 3e-4, which is
+        tuned for the 65 epochs of the quickstart. On the RNA+ADT+ATAC tutorial data
+        (200 epochs, 3 seeds), batches were mixed less well with 3e-4 (iLISI 0.59
+        instead of 0.74), with the same agreement with cell types. To get the
+        old behaviour, pass `configs` with `lr_net` and `lr_dsc` set to 3e-4.
+        `MIDAS(...)` with `train()` uses 1e-4 as before.
+*   **⚠️ New errors for data that cannot give correct results**
+    *   The modalities of a batch have different cells.
+    *   Different cells have the same name, for example the same barcode in two
+        batches. `datasets.from_dir` adds the batch to the names in this case.
+    *   Negative, infinite or NaN values where MIDAS needs counts. Before, all
+        results were NaN.
+    *   Cells without a batch (NaN in the batch column).
+    *   A feature mask whose length is not the number of features.
+    *   Modalities with different numbers of rows in `configure_data_from_dir`.
+        Before, additional rows were ignored.
+    *   A modality without `distribution_dec_<mod>` in the configs is now reported
+        when the model is built, not in the first training step.
+*   **⚠️ New warnings for data that give worse results**
+    *   RNA or ADT values that are not integers. MIDAS needs raw counts, not
+        normalized or log-transformed data.
+    *   ATAC values between 0 and 0.5, for example from TF-IDF. Binarization sets
+        them to 0.
+    *   `integrate()` without `max_epochs` for more than 2000 cells. The default of
+        65 epochs is tuned for the quickstart data and mixes batches of real data
+        less well.
+*   **🐛 Fixes — saving and loading**
+    *   Models saved from a GPU can be loaded on a machine without one.
+    *   `MIDAS.load` uses the saved `dims_x`, so models with ATAC split by
+        chromosome load with a new MuData.
+    *   `MIDAS.load` shows which batches are matched if their names differ from
+        those of the training.
+    *   Saving a loaded model keeps the optimizer state.
+*   **🐛 Fixes — training**
+    *   `integrate()` works with ATAC: it has a new argument `dims_x`, and keeps
+        the `dims_x` of an earlier `setup_mudata` call. It also has a new argument
+        `configs`.
+    *   `train(max_steps=...)` stops. Before, it ran forever.
+    *   ATAC can be trained with `precision='16-mixed'` or `'bf16-mixed'`.
+    *   `model.eval()` and `model.train(True)` work as in PyTorch.
+    *   `viz_umap_tb=True` without TensorBoard warns instead of raising an error.
+    *   Predictions run on the device of the training. Before, they used the GPU
+        after a training on the CPU.
+*   **🐛 Fixes — predictions and plots**
+    *   `predict(save_dir=...)` removes the files of an earlier, longer run, which
+        `load_predicted` would have added to the new results.
+    *   Predictions saved as CSV can be loaded if the last minibatch has one cell.
+    *   Predictions of batches with a `/` in their name can be saved and loaded.
+    *   `get_emb_umap(pred_dir=...)` works without `pred_format`.
+    *   `z_to_adata_or_mdata` accepts mosaic data from `predict(input=True)`.
+    *   `scmidas.pl.umap` computes a new UMAP if the embedding has changed.
+*   **🐛 Fixes — inputs and new modalities**
+    *   The batch column can have different types in the modalities, for example `1`
+        in the RNA and `'1'` in the ADT.
+    *   Feature masks can have any numeric type, and are ignored for modalities the
+        batch does not have.
+    *   Without `trsf_before_enc_<mod>`, imputed values of a Poisson modality are
+        rates, not log rates.
+    *   `lam_recon_<mod>` is optional, and names of distributions and modalities can
+        contain `_`, as in the documentation.
+    *   `configure_data_from_dir` accepts data without `mask/` and `.csv.gz` files,
+        and emits the announced `DeprecationWarning`.
+    *   `scmidas.nn` is the module of scmidas, not `torch.nn`.
+*   **📚 Docs**
+    *   The page on extending MIDAS said that the inverse of a transformation is
+        applied after the decoder. It never was, and should not be: the loss is
+        computed on the original data. The page now explains the output scale.
+
 ### v0.3.2 (2026-12-27)
 
 Multi-GPU (DDP) training now gives the same result as single-GPU training. All

@@ -12,7 +12,7 @@ Input: a MuData
 ~~~~~~~~~~~~~~~
 
 MIDAS accepts a single :class:`mudata.MuData` containing one
-:class:`anndata.AnnData` per modality. Three things must be set:
+:class:`anndata.AnnData` per modality. These things must be set:
 
 .. list-table::
    :widths: 6 14
@@ -24,12 +24,18 @@ MIDAS accepts a single :class:`mudata.MuData` containing one
      - Per-modality counts (or whatever ``trsf_before_enc_<m>`` expects).
        MIDAS applies its own ``log1p`` / ``binarize`` internally, so for
        RNA / ADT / ATAC just store **raw counts** here.
+   * - ``mdata[m].obs_names``
+     - Cell names. MIDAS pairs cells across modalities by name, so a cell
+       needs the same name in all its modalities, and different cells need
+       different names, also in different batches. The order does not matter.
+       All cells of a batch must have the same modalities; give cells with
+       other modalities their own batch name.
    * - ``mdata[m].obs[batch_key]``
      - A column (default name ``'batch'``) identifying the source batch.
        Required even when there is only one batch — MIDAS uses it to know
        how cells partition across batches.
    * - ``mdata[m].uns[f'mask_{batch}']`` *(optional)*
-     - A 1-D float array of length ``n_features``. ``1`` keeps a feature,
+     - A 1-D array of length ``n_features``. ``1`` keeps a feature,
        ``0`` masks it out for that batch / modality combination. Use this
        for cross-batch feature alignment when not all batches share the
        same feature set. If absent, MIDAS treats every feature as present.
@@ -145,7 +151,7 @@ directly, :meth:`MIDAS.configure_data_from_dir` accepts it:
         batch_0/
             mat/<modality>.mtx
             mask/<modality>.csv  # optional, 1-row 0/1 CSV per modality
-            cell_names.csv       # optional, one cell ID per row
+            cell_names.csv       # optional, one cell ID per row, for all modalities
         batch_1/
             ...
 

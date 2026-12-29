@@ -66,7 +66,9 @@ def umap(
             density when batches/cell types overlap).
         recompute : bool
             If False (default) and ``mdata.obsm['X_umap_<basis>']``
-            already exists, reuse it. If True, recompute UMAP.
+            already exists, reuse it unless ``mdata.obsm[basis]`` has
+            changed since. If True, always recompute UMAP. Needed after
+            changing ``n_neighbors``, ``min_dist`` or ``random_state``.
         **kwargs
             Forwarded to ``sc.pl.umap``.
 
@@ -80,12 +82,18 @@ def umap(
             f"model.get_latent_representation() and assign it first."
         )
     color_list = [color] if isinstance(color, str) else list(color)
-    keep_cols = list(set((obs_keys or []) + color_list))
+    keep_cols = list(set(list(obs_keys or []) + color_list))
     keep_cols = [c for c in keep_cols if c in mdata.obs.columns]
     obs = mdata.obs[keep_cols].copy() if keep_cols else None
 
     cache_key = f'X_umap_{basis}'
+    # One checksum per cell, so that the cached UMAP stays valid for a subset of cells.
+    source_key = f'{cache_key}_source'
+    source = pd.util.hash_pandas_object(pd.DataFrame(np.asarray(mdata.obsm[basis])), index=False)
+    source = source.to_numpy().reshape(-1, 1)
     have_cache = cache_key in mdata.obsm and not recompute
+    if have_cache and source_key in mdata.obsm:
+        have_cache = np.array_equal(mdata.obsm[source_key], source)
 
     adata = ad.AnnData(X=mdata.obsm[basis], obs=obs)
     adata.obs_names = mdata.obs_names
@@ -96,6 +104,7 @@ def umap(
         sc.pp.neighbors(adata, n_neighbors=n_neighbors, use_rep='X')
         sc.tl.umap(adata, random_state=random_state, min_dist=min_dist)
         mdata.obsm[cache_key] = adata.obsm['X_umap']
+        mdata.obsm[source_key] = source
 
     if shuffle:
         sc.pp.subsample(adata, fraction=1, random_state=random_state)
@@ -153,7 +162,11 @@ def modality_grid(
         block = out[b]
         first_mod = model.combs[batch_id][0]
         # cell IDs aligned to the FIRST modality in this batch
-        sub_obs = mdata[first_mod].obs[mdata[first_mod].obs[batch_key].astype(str) == str(b)]
+        sub_obs = mdata[first_mod].obs
+        if getattr(model, '_cell_names', None) is not None:  # mdata may have another order
+            sub_obs = sub_obs.loc[model._cell_names[batch_id]]
+        else:
+            sub_obs = sub_obs[sub_obs[batch_key].astype(str) == str(b)]
         sub_labels = sub_obs[label_key].astype(str).values if label_key in sub_obs.columns else np.full(len(sub_obs), '?')
         for k, z in block.get('z_c', {}).items():
             if z.shape[0] != len(sub_obs):
@@ -193,8 +206,7 @@ def modality_grid(
         rows = _reorder(rows)
     else:
         cols = _reorder(cols)
-    fig, axes = plt.subplots(len(rows), len(cols), figsize=(figsize * len(cols), figsize * len(rows)))
-    axes = np.atleast_2d(axes)
+    fig, axes = plt.subplots(len(rows), len(cols), figsize=(figsize * len(cols), figsize * len(rows)), squeeze=False)
 
     fig_dummy, ax_dummy = plt.subplots()
     sc.pl.umap(adata, color=label_key, show=False, ax=ax_dummy)
@@ -296,7 +308,7 @@ def plot_umap_grid(adata, axis1, axis2, color, figsize=2, point_size=2, fontsize
     axis2_names = adata.obs[axis2].unique()
     nrows = len(axis1_names)
     ncols = len(axis2_names)
-    fig, ax = plt.subplots(nrows, ncols, figsize=[figsize * ncols, figsize * nrows])
+    fig, ax = plt.subplots(nrows, ncols, figsize=[figsize * ncols, figsize * nrows], squeeze=False)
     fig_dummy, ax_dummy = plt.subplots()
     sc.pl.umap(adata, color=color, show=False, ax=ax_dummy)
     handles, labels_ = ax_dummy.get_legend_handles_labels()
@@ -376,7 +388,7 @@ def plot_z_umap_grid(adata_list, batch_col='batch', color='label', figsize=2, po
     axis2_names = adata.obs[axis2].unique()
     nrows = len(axis1_names)
     ncols = len(axis2_names)
-    fig, ax = plt.subplots(nrows, ncols, figsize=[figsize * ncols, figsize * nrows])
+    fig, ax = plt.subplots(nrows, ncols, figsize=[figsize * ncols, figsize * nrows], squeeze=False)
     fig_dummy, ax_dummy = plt.subplots()
     sc.pl.umap(adata, color=color, show=False, ax=ax_dummy)
     handles, labels_ = ax_dummy.get_legend_handles_labels()

@@ -17,6 +17,7 @@ import scipy.sparse as sp
 
 # Third-Party Library Imports
 import numpy as np
+import pandas as pd
 import torch
 import torch.distributed as dist
 from tqdm import tqdm
@@ -108,6 +109,48 @@ def average_gradients(model: torch.nn.Module) -> None:
     means = (flat[:-len(params)] / dist.get_world_size()).split([p.numel() for p in params])
     for p, mean, n in zip(params, means, n_ranks_with_grad):
         p.grad = mean.view_as(p).to(p.dtype) if n > 0 else None
+
+
+def full_precision(x: torch.Tensor) -> torch.Tensor:
+    """
+    Convert a half-precision tensor (from mixed-precision training) to float32.
+    """
+    return x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+
+
+def registered_dims_x(mdata: mu.MuData) -> Dict[str, List[int]]:
+    """
+    Feature dimensions that ``MIDAS.setup_mudata`` stored in ``mdata``.
+
+    Their order matters to the model. It comes from the list ``'mods'``, because
+    a dict that was read from an .h5mu file is sorted by name.
+    """
+    setup = mdata.uns['_scmidas']
+    return {str(m): list(map(int, setup['dims_x'][m])) for m in setup['mods']}
+
+
+def batch_labels(mdata: mu.MuData, batch_key: str) -> Dict[str, pd.Series]:
+    """
+    Batch of each cell in every modality, with the same type in all modalities.
+
+    One modality may store a batch as ``1`` and another one as ``'1'`` or ``1.0``.
+    """
+    labels = {m: mdata[m].obs[batch_key] for m in mdata.mod}
+    for modality, column in labels.items():
+        if column.isna().any():
+            raise ValueError(
+                f"{int(column.isna().sum())} cells of modality {modality!r} have no batch: "
+                f".obs[{batch_key!r}] is NaN. Give them a batch or remove them."
+            )
+    kinds = {pd.api.types.infer_dtype(column.unique().tolist()) for column in labels.values()}
+    if len(kinds) == 1 and not kinds.pop().startswith('mixed'):
+        return labels
+
+    def as_text(batch: Any) -> str:
+        is_whole = isinstance(batch, (float, np.floating)) and batch.is_integer()
+        return str(int(batch) if is_whole else batch)
+
+    return {m: column.astype(object).map(as_text) for m, column in labels.items()}
 
 
 def load_csv(filename: str) -> list:
@@ -757,6 +800,11 @@ class MemorySink(BaseSink):
         return out
 
 
+def _batch_folder(batch_name: Any) -> str:
+    """Folder of a batch. A slash in its name must not create a subfolder."""
+    return str(batch_name).replace('/', '%2F')
+
+
 @dataclass
 class DiskSinkConfig:
     save_dir: str
@@ -771,6 +819,8 @@ class DiskSink(BaseSink):
     """
     def __init__(self, cfg: DiskSinkConfig):
         self.cfg = cfg
+        if cfg.save_format not in ("npy", "csv"):
+            raise ValueError(f"Unsupported save_format={cfg.save_format}")
         self.manifest: Dict[str, Dict[str, Dict[str, List[str]]]] = {}  # batch->var->key->files
         ensure_dir(cfg.save_dir)
 
@@ -789,22 +839,35 @@ class DiskSink(BaseSink):
         self.manifest.setdefault(batch_name, {}).setdefault(var, {}).setdefault(key, [])
         i = len(self.manifest[batch_name][var][key])
         ext = "npy" if self.cfg.save_format == "npy" else "csv"
-        rel = self.cfg.fname_pattern.format(batch=batch_name, var=var, key=key, i=i, ext=ext)
+        rel = self.cfg.fname_pattern.format(batch=_batch_folder(batch_name), var=var, key=key, i=i, ext=ext)
         fpath = os.path.join(self.cfg.save_dir, rel)
+        if i == 0:
+            self._remove_old_chunks(os.path.dirname(fpath))
 
         arr = to_numpy(value)
         self._write_array(fpath, arr)
         self.manifest[batch_name][var][key].append(fpath)
 
+    @staticmethod
+    def _remove_old_chunks(folder: str):
+        """
+        Delete the chunks of an earlier run. If it had more chunks than this one,
+        ``load_predicted`` would append its last chunks to the new ones.
+        """
+        if os.path.isdir(folder):
+            for name in os.listdir(folder):
+                if re.fullmatch(r"\d{6,}\.(npy|csv)", name):
+                    os.remove(os.path.join(folder, name))
+
     def write_meta(self, batch_name: str, path: List[str], value: Any):
         # meta is small; store in a side json-like structure
         var, key = path[0], path[1]
-        self.manifest.setdefault(batch_name, {}).setdefault(var, {}).setdefault(key, [])
-        # write meta once
-        rel = f"{batch_name}/{var}/{key}/meta.npy"
+        if self.manifest.setdefault(batch_name, {}).setdefault(var, {}).setdefault(key, []):
+            return  # already written with an earlier minibatch
+        rel = f"{_batch_folder(batch_name)}/{var}/{key}/meta.npy"
         fpath = os.path.join(self.cfg.save_dir, rel)
         ensure_dir(os.path.dirname(fpath))
-        np.save(fpath, np.array(value, dtype=object), allow_pickle=True)
+        np.save(fpath, np.asarray(value), allow_pickle=True)
         self.manifest[batch_name][var][key].append(fpath)
 
     def finalize(self) -> Dict[str, Any]:
@@ -869,19 +932,19 @@ def _list_batches(save_dir: str) -> List[str]:
     for name in os.listdir(save_dir):
         p = os.path.join(save_dir, name)
         if os.path.isdir(p):
-            batches.append(name)
+            batches.append(name.replace('%2F', '/'))
     return sorted(batches)
 
 
 def _list_vars(save_dir: str, batch: str) -> List[str]:
-    p = os.path.join(save_dir, batch)
+    p = os.path.join(save_dir, _batch_folder(batch))
     if not os.path.isdir(p):
         return []
     return sorted([d for d in os.listdir(p) if os.path.isdir(os.path.join(p, d))])
 
 
 def _list_keys(save_dir: str, batch: str, var: str) -> List[str]:
-    p = os.path.join(save_dir, batch, var)
+    p = os.path.join(save_dir, _batch_folder(batch), var)
     if not os.path.isdir(p):
         return []
     return sorted([d for d in os.listdir(p) if os.path.isdir(os.path.join(p, d))])
@@ -904,13 +967,16 @@ def _load_array_file(path: str, save_format: str) -> np.ndarray:
     if save_format == "npy":
         return np.load(path, allow_pickle=False)
     if save_format == "csv":
-        return np.loadtxt(path, delimiter=",")
+        return np.loadtxt(path, delimiter=",", ndmin=2)
     raise ValueError(f"Unsupported save_format={save_format}")
 
 
 def _load_meta_file(path: str) -> Any:
-    # we saved meta as np.array(..., dtype=object) with allow_pickle=True
-    return np.load(path, allow_pickle=True).item() if np.load(path, allow_pickle=True).shape == () else np.load(path, allow_pickle=True)
+    value = np.load(path, allow_pickle=True)
+    if value.shape == ():
+        return value.item()
+    # Versions before 0.3.3 saved masks with dtype=object.
+    return value.astype(np.float32) if value.dtype == object else value
 
 
 def _concat_chunks(chunks: List[np.ndarray]) -> np.ndarray:
@@ -998,7 +1064,7 @@ def load_predicted(
     manifest: Dict[str, Dict[str, Dict[str, List[str]]]] = {}
 
     for batch in batches:
-        batch_dir = os.path.join(save_dir, batch)
+        batch_dir = os.path.join(save_dir, _batch_folder(batch))
         if not os.path.isdir(batch_dir):
             continue
 
@@ -1010,7 +1076,7 @@ def load_predicted(
             manifest[batch].setdefault(var, {})
 
             for key in _list_keys(save_dir, batch, var):
-                key_dir = os.path.join(save_dir, batch, var, key)
+                key_dir = os.path.join(batch_dir, var, key)
                 if not os.path.isdir(key_dir):
                     continue
 
@@ -1101,6 +1167,9 @@ def z_to_adata_or_mdata(pred, sparse_threshold=10000):
             * `adata.obs["batch"]` for each modality
             * `mdata.obs["batch"]` at the top level (so `sc.pl.umap(mdata, color="batch")` works)
 
+        - Without imputed or batch-corrected data, a modality only has the cells
+          in which it was measured. Cells are named by their position in ``pred``.
+
         - Latent embeddings are stored as:
             * `adata.obsm["z_c"]`, `adata.obsm["z_u"]` for single-modality data
             * `mdata.obsm["z_c"]`, `mdata.obsm["z_u"]` for multi-modality data
@@ -1124,6 +1193,7 @@ def z_to_adata_or_mdata(pred, sparse_threshold=10000):
     # 2 Collect per modality matrices
     # ----------------------------------------------------
     mod_data = {m: [] for m in mods}
+    mod_cells = {m: [] for m in mods}  # positions of the cells that have the modality
     obs_batch = []
 
     latent_c = []
@@ -1152,6 +1222,7 @@ def z_to_adata_or_mdata(pred, sparse_threshold=10000):
                 continue
 
             mod_data[m].append(X)
+            mod_cells[m].append(len(obs_batch) + np.arange(X.shape[0]))
             if n_cells is None:
                 n_cells = X.shape[0]
 
@@ -1174,8 +1245,11 @@ def z_to_adata_or_mdata(pred, sparse_threshold=10000):
     latent_c = np.concatenate(latent_c, axis=0) if latent_c else None
     latent_u = np.concatenate(latent_u, axis=0) if latent_u else None
 
-    # obs dataframe-like mapping
-    obs = {"batch": np.array(obs_batch, dtype=object)}
+    all_obs = pd.DataFrame(
+        {"batch": np.array(obs_batch, dtype=object)},
+        index=np.arange(len(obs_batch)).astype(str),
+    )
+    mod_cells = {m: np.concatenate(cells) for m, cells in mod_cells.items() if cells}
 
     # ----------------------------------------------------
     # 4 Single modality → AnnData
@@ -1189,12 +1263,13 @@ def z_to_adata_or_mdata(pred, sparse_threshold=10000):
         if X.shape[1] > sparse_threshold:
             X = csr_matrix(X)
 
-        adata = ad.AnnData(X=X, obs=obs)
+        cells = mod_cells[m]
+        adata = ad.AnnData(X=X, obs=all_obs.iloc[cells].copy())
 
         if latent_c is not None:
-            adata.obsm["z_c"] = latent_c
+            adata.obsm["z_c"] = latent_c[cells]
         if latent_u is not None:
-            adata.obsm["z_u"] = latent_u
+            adata.obsm["z_u"] = latent_u[cells]
 
         if m in masks:
             adata.uns["mask"] = masks[m]
@@ -1215,7 +1290,7 @@ def z_to_adata_or_mdata(pred, sparse_threshold=10000):
             X = csr_matrix(X)
 
         # IMPORTANT: each modality gets its own obs with batch
-        adata_m = ad.AnnData(X=X, obs=obs)
+        adata_m = ad.AnnData(X=X, obs=all_obs.iloc[mod_cells[m]].copy())
 
         if m in masks:
             adata_m.uns["mask"] = masks[m]
@@ -1228,13 +1303,12 @@ def z_to_adata_or_mdata(pred, sparse_threshold=10000):
     mdata = mu.MuData(adatas)
 
     # IMPORTANT: add batch to TOP-LEVEL obs so sc.pl.umap(mdata, color="batch") works
-    # Use the obs from the first modality (same length/order)
-    first_mod = next(iter(mdata.mod.keys()))
-    mdata.obs["batch"] = mdata.mod[first_mod].obs["batch"].to_numpy()
+    cells = mdata.obs_names.astype(int).to_numpy()
+    mdata.obs["batch"] = all_obs["batch"].to_numpy()[cells]
 
     if latent_c is not None:
-        mdata.obsm["z_c"] = latent_c
+        mdata.obsm["z_c"] = latent_c[cells]
     if latent_u is not None:
-        mdata.obsm["z_u"] = latent_u
+        mdata.obsm["z_u"] = latent_u[cells]
 
     return mdata

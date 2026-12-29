@@ -31,7 +31,9 @@ configs_all["default"] = {
 "lam_recon_rna" : 1,     # Weight for RNA reconstruction loss.
 "lam_recon_adt" : 1,     # Weight for ADT reconstruction loss.
 "lam_recon_atac" : 1,    # Weight for ATAC reconstruction loss.
-"lam_recon_s" : 1000,    # Weight for batch indices reconstruction loss.
+# In the paper (Eq. 23 and 30), beta_x = 4 is added in two places: to the KLD of u
+# (lam_kld_u = 1 + beta_x) and to gamma = 1000, the likelihood weight of the batch indices.
+"lam_recon_s" : 1004,    # Weight for batch indices reconstruction loss (gamma + beta_x).
 
 # Discriminator iteration
 "n_iter_disc" : 3,  # Number of discriminator iterations before training the VAE.
